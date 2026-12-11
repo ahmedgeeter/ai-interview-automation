@@ -266,21 +266,6 @@ cd backend
 pytest tests/ -v
 ```
 
-### End-to-End Interview Verification
-A standalone verification script (`scratch/verify_e2e_clean.py`) tests the complete interview flow programmatically:
-1. Initializes a session via REST (`POST /api/start-session`).
-2. Connects to the WebSocket gateway (`/ws/{session_id}`).
-3. Receives generated technical questions.
-4. Submits realistic candidate answers.
-5. Verifies barge-in handling and completion events.
-6. Polls and validates the structured scorecard from `/api/scorecard/{session_id}`.
-
-Run the end-to-end verification:
-
-```bash
-python scratch/verify_e2e_clean.py
-```
-
 ### Production Build Validation
 Verify production frontend compilation:
 

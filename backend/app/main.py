@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 
 # Ensure .env is loaded immediately before any internal module imports
 load_dotenv()
-if not os.getenv("ELEVENLABS_API_KEY"):
+if not (os.getenv("ELEVENLABS_API_KEY") or os.getenv("ELEVEN_API_KEY")):
     load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 if sys.platform == "win32":

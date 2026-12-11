@@ -64,7 +64,8 @@ class BaseTTSProvider(ABC):
 class ElevenLabsProvider:
     def __init__(self):
         self.keys: List[str] = []
-        primary = os.getenv("ELEVENLABS_API_KEY", "").strip()
+        # Accept ELEVEN_API_KEY too (the name used on the Render service).
+        primary = (os.getenv("ELEVENLABS_API_KEY") or os.getenv("ELEVEN_API_KEY") or "").strip()
         if primary:
             self.keys.append(primary)
         fallback = os.getenv("ELEVENLABS_API_KEY_FALLBACK", "").strip()
