@@ -146,3 +146,11 @@ def test_start_session_cv_spoofing_rejected():
     assert response.status_code == 400
     assert "Invalid file signature" in response.json()["detail"]
 
+
+
+def test_async_url_drops_libpq_only_params():
+    from app.models.database import get_async_url
+    url = get_async_url("postgresql://u:p@db.example.com/app?sslmode=require&channel_binding=require")
+    assert url == "postgresql+asyncpg://u:p@db.example.com/app"
+    url = get_async_url("postgres://u:p@db.example.com/app?sslmode=require&application_name=x")
+    assert url == "postgresql+asyncpg://u:p@db.example.com/app?application_name=x"

@@ -18,7 +18,9 @@ def get_async_url(url: str) -> str:
     # Strip incompatible sslmode from query string if present for asyncpg
     if "?" in url:
         base, query = url.split("?", 1)
-        params = [p for p in query.split("&") if not p.startswith("sslmode=") and not p.startswith("ssl=")]
+        # asyncpg rejects libpq-only options (sslmode, channel_binding); SSL is set via connect_args.
+        drop = ("sslmode=", "ssl=", "channel_binding=")
+        params = [p for p in query.split("&") if not p.startswith(drop)]
         url = base + ("?" + "&".join(params) if params else "")
     return url
 
