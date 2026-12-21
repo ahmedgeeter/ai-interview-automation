@@ -10,8 +10,7 @@ load_dotenv()
 from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage
-from sqlalchemy import select
-from app.models.database import async_session_maker, sync_session_maker
+from app.models.database import sync_session_maker
 from app.models.models import Evaluation, Session
 from app.workers.celery_app import celery_app
 
@@ -20,8 +19,8 @@ logger = logging.getLogger(__name__)
 # Seconds to wait for a worker before evaluating in this process.
 CELERY_RESULT_TIMEOUT = float(os.getenv("CELERY_RESULT_TIMEOUT", "90"))
 
-GROQ_EVAL_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
-GEMINI_EVAL_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GROQ_EVAL_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GEMINI_EVAL_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 
 def _generate_scorecard_sync(job_title: str, history: str) -> dict:
@@ -120,7 +119,7 @@ def run_evaluation_sync(session_id: str, job_title: str, messages: list) -> dict
                 
         history = "\n".join(history_msgs)
         if not history:
-            history = "Candidate participated in technical interview."
+            return {"error": "No transcript to evaluate"}
 
         scorecard = _generate_scorecard_sync(job_title, history)
         _save_and_publish_sync(session_id, scorecard)

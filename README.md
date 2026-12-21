@@ -1,6 +1,6 @@
 # AutoHire: Autonomous Multimodal Technical Interview System
 
-AutoHire is an independent project: a real-time AI technical interviewer that works by voice and text. Built on LangGraph state machines, LLM inference (Groq Qwen-3.8-27b with Google Gemini Flash fallback), full-duplex WebSockets, and asynchronous evaluation pipelines, it asks questions, adapts to the answers and scores the interview.
+AutoHire is an independent project: a real-time AI technical interviewer that works by voice and text. Built on LangGraph state machines, LLM inference (Groq gpt-oss-120b with a smaller Groq model and Google Gemini Flash as fallbacks), full-duplex WebSockets, and asynchronous evaluation pipelines, it asks questions, adapts to the answers and scores the interview.
 
 The system supports specialized language engines, including English and professional Egyptian Arabic Technical Dialect (combining authentic regional tech-lead phrasing with Latin-script technical identifiers), live domain research, anti-cheat proctoring, and comprehensive candidate evaluation.
 
@@ -33,8 +33,8 @@ flowchart TB
     end
 
     subgraph InferenceLayer["High-Speed Inference & Voice"]
-        GroqEngine["Primary LLM: Groq Qwen-3.8-27b"]
-        GeminiEngine["Fallback LLM: Gemini 2.5 Flash"]
+        GroqEngine["Primary LLM: Groq gpt-oss-120b"]
+        GeminiEngine["Fallback LLM: Gemini 3.8 Flash"]
         TTS["Edge-TTS / ElevenLabs Audio Pipeline"]
         LangfuseTracing["Langfuse Observability & Tracing"]
     end
@@ -76,8 +76,8 @@ flowchart TB
 - **Backend Application Gateway:** FastAPI with Python 3.11, Uvicorn ASGI server, supporting asynchronous WebSockets and non-blocking I/O.
 - **State Machine & Graph Orchestration:** LangGraph and LangChain Core for deterministic state transitions, message tracking, dynamic rubric comparison, and execution checkpoints.
 - **Inference Hardware & Providers:**
-  - Primary Conversational Engine: Groq, `qwen/qwen3.8-27b` by default (`GROQ_MODEL`).
-  - Fallback Engine: Google Gemini 2.5 Flash with automatic cross-provider retry logic.
+  - Primary Conversational Engine: Groq, `openai/gpt-oss-120b` by default (`GROQ_MODEL`), then `openai/gpt-oss-20b` (`GROQ_FALLBACK_MODEL`).
+  - Fallback Engine: Google Gemini 3.8 Flash (`GEMINI_MODEL`).
 - **Audio Processing & Speech Synthesis:** Decoupled phonetic middleware with streaming Base64 audio delivery via Edge-TTS (`ar-EG-ShakirNeural`) and ElevenLabs.
 - **Document Processing & Upload Security:** Modern `pypdf` with strict binary magic bytes validation (`%PDF-`, `PK\x03\x04`) preventing MIME spoofing.
 - **Database & Persistence:** SQLAlchemy 2.0 with asynchronous drivers (`asyncpg` for PostgreSQL, `aiosqlite` for SQLite zero-config local fallback).
@@ -205,7 +205,7 @@ GROQ_MODEL=qwen/qwen3.8-27b
 
 # Fallback LLM Configuration
 GOOGLE_API_KEY=your_google_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash
 
 # Database Configuration (Leave blank for automatic zero-config SQLite fallback)
 POSTGRES_URL=

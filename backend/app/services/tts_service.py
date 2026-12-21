@@ -246,8 +246,8 @@ def split_into_speech_chunks(text: str) -> List[str]:
                     if buf:
                         chunks.append(buf)
                     buf = p
-            if buffer if (buffer := buf) else "":
-                chunks.append(buffer)
+            if buf:
+                chunks.append(buf)
         else:
             chunks.append(sentence)
 
