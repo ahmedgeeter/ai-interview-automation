@@ -15,6 +15,7 @@ ddgs
 python-multipart
 langgraph-checkpoint
 asyncpg
+psycopg2-binary
 sqlalchemy[asyncio]
 langfuse
 websockets

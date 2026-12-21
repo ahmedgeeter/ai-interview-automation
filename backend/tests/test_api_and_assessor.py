@@ -154,3 +154,39 @@ def test_async_url_drops_libpq_only_params():
     assert url == "postgresql+asyncpg://u:p@db.example.com/app"
     url = get_async_url("postgres://u:p@db.example.com/app?sslmode=require&application_name=x")
     assert url == "postgresql+asyncpg://u:p@db.example.com/app?application_name=x"
+
+
+@pytest.mark.asyncio
+async def test_evaluation_runs_on_worker_with_the_compose_broker(monkeypatch):
+    """The docker-compose broker URL must reach Celery, not the in-process path."""
+    from app.workers import assessor
+    monkeypatch.setenv("CELERY_BROKER_URL", "redis://redis:6379/0")
+    task = MagicMock(id="t1")
+    task.get.return_value = {"technical_depth": 70}
+    with patch.object(assessor.evaluate_candidate_task, "apply_async", return_value=task) as send, \
+         patch.object(assessor, "run_evaluation_sync") as local:
+        assert await assessor.evaluate_candidate("s1", "AI Engineer", []) == {"technical_depth": 70}
+    send.assert_called_once()
+    local.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_evaluation_falls_back_when_worker_times_out(monkeypatch):
+    from app.workers import assessor
+    monkeypatch.setenv("CELERY_BROKER_URL", "redis://redis:6379/0")
+    task = MagicMock(id="t1")
+    task.get.side_effect = TimeoutError()
+    with patch.object(assessor.evaluate_candidate_task, "apply_async", return_value=task), \
+         patch.object(assessor, "run_evaluation_sync", return_value={"technical_depth": 60}):
+        assert await assessor.evaluate_candidate("s1", "AI Engineer", []) == {"technical_depth": 60}
+    task.revoke.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_evaluation_runs_locally_without_a_broker(monkeypatch):
+    from app.workers import assessor
+    monkeypatch.delenv("CELERY_BROKER_URL", raising=False)
+    with patch.object(assessor.evaluate_candidate_task, "apply_async") as send, \
+         patch.object(assessor, "run_evaluation_sync", return_value={"technical_depth": 50}):
+        assert await assessor.evaluate_candidate("s1", "AI Engineer", []) == {"technical_depth": 50}
+    send.assert_not_called()

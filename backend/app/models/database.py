@@ -32,6 +32,9 @@ def get_sync_url(url: str) -> str:
         url = url.replace("postgres://", "postgresql://", 1)
     return url
 
+# The "postgres" host only resolves inside docker-compose, which sets DOCKER_CONTAINER.
+unreachable_compose_host = "@postgres:5432" in RAW_URL and not os.getenv("DOCKER_CONTAINER")
+
 # Auto-detect SQLite fallback if running locally or in tests
 if RAW_URL and "sqlite" in RAW_URL:
     if "sqlite+aiosqlite://" in RAW_URL:
@@ -40,7 +43,7 @@ if RAW_URL and "sqlite" in RAW_URL:
     else:
         ASYNC_POSTGRES_URL = RAW_URL.replace("sqlite://", "sqlite+aiosqlite://")
         SYNC_POSTGRES_URL = RAW_URL
-elif not RAW_URL or os.getenv("USE_SQLITE", "").lower() in ("true", "1") or "@postgres:5432" in RAW_URL:
+elif not RAW_URL or os.getenv("USE_SQLITE", "").lower() in ("true", "1") or unreachable_compose_host:
     ASYNC_POSTGRES_URL = "sqlite+aiosqlite:///./autohire.db"
     SYNC_POSTGRES_URL = "sqlite:///./autohire.db"
 else:
