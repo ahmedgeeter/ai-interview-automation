@@ -21,6 +21,7 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_community.tools import DuckDuckGoSearchRun
 from app.graph.state import InterviewState
 from app.models.schema import ScorecardPayload
+from app.services.scorecard_parser import parse_scorecard
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -485,21 +486,11 @@ Transcript:
         try:
             eval_structured = primary_evaluator_llm.with_structured_output(ScorecardPayload)
             response_obj = await eval_structured.ainvoke([HumanMessage(content=full_prompt)])
-            if hasattr(response_obj, 'model_dump'):
-                payload = response_obj.model_dump()
-            elif hasattr(response_obj, 'dict'):
-                payload = response_obj.dict()
-            elif isinstance(response_obj, dict):
-                payload = response_obj
-            else:
-                payload = dict(response_obj)
+            payload = ScorecardPayload.model_validate(response_obj).model_dump()
         except Exception as p_err:
             print(f"[Evaluator Tier 1 Structured Error]: {p_err}. Trying standard prompt...")
             resp = await primary_evaluator_llm.ainvoke([HumanMessage(content=full_prompt)])
-            content = resp.content
-            if "{" in content:
-                content = content[content.find("{"):content.rfind("}")+1]
-            payload = json.loads(content)
+            payload = parse_scorecard(resp.content)
     except Exception as e1:
         print(f"[Evaluator Tier 1 Failed]: {e1}. Switching to Tier 2 (Groq 8B)...")
 
@@ -507,14 +498,7 @@ Transcript:
     if not payload:
         try:
             fallback_res = await fallback_evaluator_llm.ainvoke([HumanMessage(content=full_prompt)])
-            content = fallback_res.content
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0]
-            elif "{" in content:
-                content = content[content.find("{"):content.rfind("}")+1]
-            payload = json.loads(content.strip())
+            payload = parse_scorecard(fallback_res.content)
         except Exception as e2:
             print(f"[Evaluator Tier 2 Failed]: {e2}. Switching to Tier 3 (Gemini 1.5 Flash)...")
 
@@ -522,14 +506,7 @@ Transcript:
     if not payload:
         try:
             gemini_res = await gemini_evaluator_llm.ainvoke([HumanMessage(content=full_prompt)])
-            content = gemini_res.content
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0]
-            elif "{" in content:
-                content = content[content.find("{"):content.rfind("}")+1]
-            payload = json.loads(content.strip())
+            payload = parse_scorecard(gemini_res.content)
         except Exception as e3:
             print(f"[Evaluator Tier 3 Failed]: {e3}. Using Evidence-Based Heuristic...")
 
