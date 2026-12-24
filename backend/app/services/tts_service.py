@@ -1,14 +1,16 @@
 """
 Speech for the interviewer.
 
-ElevenLabs is used when a key is set, then Microsoft neural voices through
-edge-tts. Sentences are synthesized at the same time and returned in order. When
+ElevenLabs is used when a key is set, then Gemini for Egyptian, then Microsoft
+neural voices through edge-tts. Sentences are synthesized at the same time and returned in order. When
 no engine works, the caller gets the text, so the browser can read it out.
 """
 import asyncio
 import base64
+import io
 import os
 import time
+import wave
 from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional, Tuple
 
 import edge_tts
@@ -26,20 +28,29 @@ ELEVENLABS_VOICES = {
     "en": os.getenv("ELEVENLABS_VOICE_ID", "IKne3meq5aSn9XLyUdCD"),
 }
 
-# All male, so the interviewer never changes gender. Egyptian uses an Egyptian
-# voice first: a Saudi voice reads the same words with a Gulf accent.
+# All male, so the interviewer never changes gender. ar-EG-ShakirNeural is the
+# Egyptian one, but on the live server it took 5 seconds or never answered
+# (2026-12-24), while Hamed took under 1. So Shakir is only a last resort.
 VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
-    "ar-eg": {"voices": ["ar-EG-ShakirNeural", "ar-SA-HamedNeural"], "rate": "+0%"},
+    "ar-eg": {"voices": ["ar-SA-HamedNeural", "ar-EG-ShakirNeural"], "rate": "+0%"},
     "ar": {"voices": ["ar-SA-HamedNeural", "ar-EG-ShakirNeural"], "rate": "+4%"},
     "en": {"voices": ["en-US-BrianNeural", "en-US-ChristopherNeural"], "rate": "+4%"},
 }
+
+# Gemini speaks Egyptian Arabic, which it lists as a language of its own.
+GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Charon")
+GEMINI_TTS_TIMEOUT = 12.0
+# If Gemini is not done by now, a Microsoft voice starts too and the first one ready wins.
+GEMINI_HEAD_START = 4.5
 
 ELEVENLABS_TIMEOUT = 5.0
 EDGE_TIMEOUT = 6.0
 # Then the browser reads the sentence, which beats a longer silence.
 EDGE_TOTAL_TIMEOUT = 10.0
-# Leave ElevenLabs alone for this long after a refusal, instead of failing on every sentence.
-ELEVENLABS_COOLDOWN = 600.0
+# Leave an engine alone for this long after a refusal, instead of failing on every sentence.
+REFUSED_PAUSE = 600.0
+BUSY_PAUSE = 60.0
 MAX_PARALLEL = 3
 
 
@@ -48,54 +59,119 @@ class SpeechChunk(NamedTuple):
     audio_base64: Optional[str]  # None when no engine could speak the text
 
 
-class ElevenLabsError(Exception):
+class EngineError(Exception):
     pass
 
 
-class ElevenLabsProvider:
-    def __init__(self):
-        # ELEVEN_API_KEY is the name used on the Render service.
-        names = ("ELEVENLABS_API_KEY", "ELEVEN_API_KEY", "ELEVENLABS_API_KEY_FALLBACK")
-        self.keys: List[str] = list(dict.fromkeys(k for n in names if (k := os.getenv(n, "").strip())))
+class HttpEngine:
+    """A paid voice API that is paused when it refuses or stalls."""
+
+    name = ""
+    timeout = 5.0
+
+    def __init__(self, keys: List[str]):
+        self.keys = keys
         self.paused_until = 0.0
         self._client: Optional[httpx.AsyncClient] = None
 
     def is_available(self) -> bool:
         return bool(self.keys) and time.monotonic() >= self.paused_until
 
-    def pause(self, reason: str, seconds: float = ELEVENLABS_COOLDOWN):
+    def pause(self, reason: str, seconds: float = REFUSED_PAUSE):
         if self.is_available():
-            print(f"[TTS] ElevenLabs paused for {seconds:.0f}s: {reason}")
+            print(f"[TTS] {self.name} paused for {seconds:.0f}s: {reason}")
         self.paused_until = max(self.paused_until, time.monotonic() + seconds)
 
     def _http(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(ELEVENLABS_TIMEOUT, connect=2.5))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(self.timeout, connect=2.5))
         return self._client
 
-    async def synthesize(self, text: str, language: str) -> bytes:
+    async def _request(self, key: str, text: str, language: str) -> httpx.Response:
+        raise NotImplementedError
+
+    def _audio(self, response: httpx.Response) -> bytes:
+        return response.content
+
+    async def synthesize(self, text: str, language: str) -> Optional[bytes]:
+        """Audio, or None after pausing the engine."""
+        try:
+            for key in self.keys:
+                res = await asyncio.wait_for(self._request(key, text, language), self.timeout)
+                if res.status_code == 200:
+                    audio = self._audio(res)
+                    if audio:
+                        return audio
+                    raise EngineError("no audio in the reply")
+            # The body says why: a wrong key, a plan limit or a used-up quota.
+            reason = " ".join(res.text.split())[:300]
+            self.pause(f"HTTP {res.status_code} {reason}", BUSY_PAUSE if res.status_code >= 429 else REFUSED_PAUSE)
+        except Exception as e:
+            self.pause(f"{type(e).__name__} {e}", BUSY_PAUSE)
+        return None
+
+
+class ElevenLabsEngine(HttpEngine):
+    name = "ElevenLabs"
+    timeout = ELEVENLABS_TIMEOUT
+
+    async def _request(self, key, text, language):
         voice_id = ELEVENLABS_VOICES.get(language, ELEVENLABS_VOICES["en"])
-        body = {
-            "text": text,
-            "model_id": "eleven_flash_v2_5",
-            "voice_settings": {"stability": 0.45, "similarity_boost": 0.85},
-        }
-        status = None
-        for key in list(self.keys):
-            res = await self._http().post(
-                f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
-                json=body,
-                headers={"Accept": "audio/mpeg", "xi-api-key": key},
-            )
-            if res.status_code == 200 and res.content:
-                return res.content
-            status = res.status_code
-        # 401, 402 and 429 mean the key, the plan or the quota. None of them passes by the next sentence.
-        self.pause(f"HTTP {status}")
-        raise ElevenLabsError(f"HTTP {status}")
+        return await self._http().post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+            json={
+                "text": text,
+                "model_id": "eleven_flash_v2_5",
+                "voice_settings": {"stability": 0.45, "similarity_boost": 0.85},
+            },
+            headers={"Accept": "audio/mpeg", "xi-api-key": key},
+        )
 
 
-_eleven_provider = ElevenLabsProvider()
+class GeminiEngine(HttpEngine):
+    name = "Gemini voice"
+    timeout = GEMINI_TTS_TIMEOUT
+
+    async def _request(self, key, text, language):
+        return await self._http().post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent",
+            json={
+                "contents": [{"parts": [{"text": text}]}],
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE}}},
+                },
+            },
+            headers={"x-goog-api-key": key},
+        )
+
+    def _audio(self, response):
+        try:
+            data = response.json()["candidates"][0]["content"]["parts"][0]["inlineData"]
+        except (KeyError, IndexError) as e:
+            raise EngineError("no audio in the reply") from e
+        audio = base64.b64decode(data["data"])
+        return audio if audio.startswith(b"RIFF") else pcm_to_wav(audio)
+
+
+def pcm_to_wav(pcm: bytes, rate: int = 24000) -> bytes:
+    """Older Gemini voices return bare 16-bit samples, which browsers cannot play."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def _keys(*names: str) -> List[str]:
+    return list(dict.fromkeys(k for n in names if (k := os.getenv(n, "").strip())))
+
+
+# ELEVEN_API_KEY is the name used on the Render service.
+_elevenlabs = ElevenLabsEngine(_keys("ELEVENLABS_API_KEY", "ELEVEN_API_KEY", "ELEVENLABS_API_KEY_FALLBACK"))
+_gemini = GeminiEngine(_keys("GOOGLE_API_KEY"))
 
 
 async def _edge_synthesize(text: str, voice: str, rate: str) -> bytes:
@@ -110,17 +186,34 @@ async def _edge_synthesize(text: str, voice: str, rate: str) -> bytes:
 
 async def _synthesize(text: str, language: str) -> Optional[bytes]:
     """Audio for one sentence from the first engine that works."""
-    if _eleven_provider.is_available():
-        try:
-            return await asyncio.wait_for(
-                _eleven_provider.synthesize(speech_text(text, language, latin_terms=True), language),
-                ELEVENLABS_TIMEOUT,
-            )
-        except ElevenLabsError:
-            pass
-        except Exception as e:
-            _eleven_provider.pause(type(e).__name__, seconds=60.0)
+    if _elevenlabs.is_available():
+        audio = await _elevenlabs.synthesize(speech_text(text, language, latin_terms=True), language)
+        if audio:
+            return audio
+    if language != "ar-eg" or not _gemini.is_available():
+        return await _microsoft(text, language)
 
+    gemini = asyncio.create_task(_gemini.synthesize(speech_text(text, language, latin_terms=True), language))
+    microsoft = None
+    try:
+        await asyncio.wait({gemini}, timeout=GEMINI_HEAD_START)
+        if gemini.done() and gemini.result():
+            return gemini.result()
+        microsoft = asyncio.create_task(_microsoft(text, language))
+        waiting = {microsoft} if gemini.done() else {gemini, microsoft}
+        while waiting:
+            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.result():
+                    return task.result()
+        return None
+    finally:
+        for task in (gemini, microsoft):
+            if task:
+                task.cancel()
+
+
+async def _microsoft(text: str, language: str) -> Optional[bytes]:
     profile = VOICE_PROFILES.get(language, VOICE_PROFILES["en"])
     spoken = speech_text(text, language)
     first, *others = profile["voices"]

@@ -11,11 +11,24 @@ TEXT = "الجملة الأولى طويلة شوية. الجملة التاني
 
 
 @pytest.fixture(autouse=True)
-def no_elevenlabs():
-    provider = tts.ElevenLabsProvider()
-    provider.keys = []
-    with patch.object(tts, "_eleven_provider", provider):
-        yield provider
+def engines():
+    """Both paid engines, switched off until a test gives them a key."""
+    with patch.object(tts, "_elevenlabs", tts.ElevenLabsEngine([])), patch.object(tts, "_gemini", tts.GeminiEngine([])):
+        yield tts
+
+
+def answer_with(engine, handler):
+    engine.keys = ["k"]
+    engine._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def microsoft(*_):
+    return b"mp3"
+
+
+def gemini_reply(audio):
+    part = {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(audio).decode()}}
+    return httpx.Response(200, json={"candidates": [{"content": {"parts": [part]}}]})
 
 
 async def collect(text=TEXT, language="ar-eg"):
@@ -37,7 +50,7 @@ async def test_sentences_are_made_together_and_sent_in_order():
 
 
 @pytest.mark.asyncio
-async def test_egyptian_uses_the_egyptian_voice_and_retries_it():
+async def test_a_dropped_microsoft_voice_is_tried_again():
     used = []
 
     async def edge(text, voice, rate):
@@ -48,7 +61,7 @@ async def test_egyptian_uses_the_egyptian_voice_and_retries_it():
 
     with patch.object(tts, "_edge_synthesize", edge):
         chunks = await collect("جملة واحدة بس هنا.")
-    assert used == ["ar-EG-ShakirNeural"] * 2
+    assert used == ["ar-SA-HamedNeural"] * 2
     assert chunks[0].audio_base64
 
 
@@ -64,26 +77,50 @@ async def test_text_comes_back_when_every_voice_fails():
 
 
 @pytest.mark.asyncio
-async def test_refused_elevenlabs_is_not_called_again(no_elevenlabs):
+async def test_refused_elevenlabs_is_not_called_again(engines):
     calls = []
 
     def refuse(request):
         calls.append(request)
-        return httpx.Response(402)
+        return httpx.Response(401, json={"detail": "invalid key"})
 
-    async def edge(*_):
-        return b"mp3"
-
-    no_elevenlabs.keys = ["k"]
-    no_elevenlabs._client = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
-    with patch.object(tts, "_edge_synthesize", edge):
+    answer_with(engines._elevenlabs, refuse)
+    with patch.object(tts, "_edge_synthesize", microsoft):
         assert (await collect("جملة أولى كاملة هنا."))[0].audio_base64
         assert (await collect("جملة تانية كاملة هنا."))[0].audio_base64
     assert len(calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_real_elevenlabs_client_can_be_created(no_elevenlabs):
+async def test_gemini_speaks_egyptian_only(engines):
+    answer_with(engines._gemini, lambda _: gemini_reply(b"RIFFwav"))
+    with patch.object(tts, "_edge_synthesize", microsoft):
+        assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"RIFFwav"
+        assert base64.b64decode((await collect("A full sentence here.", "en"))[0].audio_base64) == b"mp3"
+
+
+@pytest.mark.asyncio
+async def test_bare_gemini_samples_become_a_wav(engines):
+    answer_with(engines._gemini, lambda _: gemini_reply(b"\x00\x01" * 100))
+    assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64).startswith(b"RIFF")
+
+
+@pytest.mark.asyncio
+async def test_microsoft_takes_over_from_a_slow_or_refused_gemini(engines):
+    async def slow(_):
+        await asyncio.sleep(5)
+
+    with patch.object(tts, "_edge_synthesize", microsoft), patch.object(tts, "GEMINI_HEAD_START", 0.05):
+        answer_with(engines._gemini, slow)
+        started = asyncio.get_running_loop().time()
+        assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"mp3"
+        assert asyncio.get_running_loop().time() - started < 1
+        answer_with(engines._gemini, lambda _: httpx.Response(429, text="quota"))
+        assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"mp3"
+    assert not engines._gemini.is_available()
+
+
+@pytest.mark.asyncio
+async def test_real_http_client_can_be_created(engines):
     # http2=True needs the h2 package, which was missing in production.
-    assert no_elevenlabs._http()
-    await no_elevenlabs._http().aclose()
+    await engines._elevenlabs._http().aclose()

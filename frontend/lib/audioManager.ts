@@ -97,12 +97,12 @@ function run(start: (finish: (result: PlayResult) => void) => () => void): Promi
   });
 }
 
-/** Play a base64 MP3. "blocked" means the browser wants a click first. */
+/** Play a base64 MP3 or WAV. "blocked" means the browser wants a click first. */
 export function playMp3Base64(base64: string): Promise<PlayResult> {
   return run((finish) => {
     const el = getAudio();
     const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }));
+    const url = URL.createObjectURL(new Blob([bytes], { type: base64.startsWith("UklGR") ? "audio/wav" : "audio/mpeg" }));
 
     let lastTime = -1;
     let lastProgress = Date.now();
