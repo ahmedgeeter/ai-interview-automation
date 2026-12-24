@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import time
 from unittest.mock import patch
 
 import httpx
@@ -124,3 +125,21 @@ async def test_microsoft_takes_over_from_a_slow_or_refused_gemini(engines):
 async def test_real_http_client_can_be_created(engines):
     # http2=True needs the h2 package, which was missing in production.
     await engines._elevenlabs._http().aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_gets_a_question_in_one_request_and_rests_after_the_daily_limit(engines):
+    calls = []
+
+    def once(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return gemini_reply(b"RIFFwav")
+        return httpx.Response(429, json={"error": {"details": [{"quotaId": "RequestsPerDayPerProject-FreeTier"}]}})
+
+    answer_with(engines._gemini, once)
+    with patch.object(tts, "_edge_synthesize", microsoft):
+        assert len(await collect("جملة أولى كاملة هنا. وسؤال كامل بعدها؟")) == 1
+        assert (await collect("جملة تانية كاملة هنا."))[0].audio_base64
+    assert len(calls) == 2
+    assert engines._gemini.paused_until - time.monotonic() > 3000

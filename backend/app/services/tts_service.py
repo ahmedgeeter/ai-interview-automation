@@ -9,6 +9,7 @@ import asyncio
 import base64
 import io
 import os
+import re
 import time
 import wave
 from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional, Tuple
@@ -42,7 +43,9 @@ GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
 GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Charon")
 GEMINI_TTS_TIMEOUT = 12.0
 # If Gemini is not done by now, a Microsoft voice starts too and the first one ready wins.
-GEMINI_HEAD_START = 4.5
+GEMINI_HEAD_START = 6.0
+# The free quota counts requests (3 a minute here), so a question goes in one piece.
+GEMINI_MAX_CHARS = 400
 
 ELEVENLABS_TIMEOUT = 5.0
 EDGE_TIMEOUT = 6.0
@@ -51,6 +54,7 @@ EDGE_TOTAL_TIMEOUT = 10.0
 # Leave an engine alone for this long after a refusal, instead of failing on every sentence.
 REFUSED_PAUSE = 600.0
 BUSY_PAUSE = 60.0
+DAILY_LIMIT_PAUSE = 3600.0
 MAX_PARALLEL = 3
 
 
@@ -104,8 +108,12 @@ class HttpEngine:
                         return audio
                     raise EngineError("no audio in the reply")
             # The body says why: a wrong key, a plan limit or a used-up quota.
-            reason = " ".join(res.text.split())[:300]
-            self.pause(f"HTTP {res.status_code} {reason}", BUSY_PAUSE if res.status_code >= 429 else REFUSED_PAUSE)
+            reason = " ".join(re.findall(r'"quotaId":\s*"([^"]+)"', res.text)) or " ".join(res.text.split())[:300]
+            if "PerDay" in reason:
+                seconds = DAILY_LIMIT_PAUSE
+            else:
+                seconds = BUSY_PAUSE if res.status_code >= 429 else REFUSED_PAUSE
+            self.pause(f"HTTP {res.status_code} {reason}", seconds)
         except Exception as e:
             self.pause(f"{type(e).__name__} {e}", BUSY_PAUSE)
         return None
@@ -240,7 +248,9 @@ async def stream_speech(text: str, language: str = "en") -> AsyncGenerator[Speec
         async with slots:
             return await _synthesize(sentence, language)
 
-    sentences = split_sentences(text or "")
+    text = (text or "").strip()
+    whole = language == "ar-eg" and _gemini.is_available() and not _elevenlabs.is_available()
+    sentences = [text] if whole and 0 < len(text) <= GEMINI_MAX_CHARS else split_sentences(text)
     tasks = [asyncio.create_task(speak(s)) for s in sentences]
     try:
         for sentence, task in zip(sentences, tasks):
