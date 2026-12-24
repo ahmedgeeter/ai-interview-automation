@@ -14,7 +14,9 @@ TEXT = "الجملة الأولى طويلة شوية. الجملة التاني
 @pytest.fixture(autouse=True)
 def engines():
     """Both paid engines, switched off until a test gives them a key."""
-    with patch.object(tts, "_elevenlabs", tts.ElevenLabsEngine([])), patch.object(tts, "_gemini", tts.GeminiEngine([])):
+    with patch.object(tts, "_elevenlabs", tts.ElevenLabsEngine([])), patch.object(
+        tts, "_geminis", [tts.GeminiEngine([], m) for m in tts.GEMINI_TTS_MODELS]
+    ):
         yield tts
 
 
@@ -94,7 +96,7 @@ async def test_refused_elevenlabs_is_not_called_again(engines):
 
 @pytest.mark.asyncio
 async def test_gemini_speaks_egyptian_only(engines):
-    answer_with(engines._gemini, lambda _: gemini_reply(b"RIFFwav"))
+    answer_with(engines._geminis[0], lambda _: gemini_reply(b"RIFFwav"))
     with patch.object(tts, "_edge_synthesize", microsoft):
         assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"RIFFwav"
         assert base64.b64decode((await collect("A full sentence here.", "en"))[0].audio_base64) == b"mp3"
@@ -102,7 +104,7 @@ async def test_gemini_speaks_egyptian_only(engines):
 
 @pytest.mark.asyncio
 async def test_bare_gemini_samples_become_a_wav(engines):
-    answer_with(engines._gemini, lambda _: gemini_reply(b"\x00\x01" * 100))
+    answer_with(engines._geminis[0], lambda _: gemini_reply(b"\x00\x01" * 100))
     assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64).startswith(b"RIFF")
 
 
@@ -112,13 +114,13 @@ async def test_microsoft_takes_over_from_a_slow_or_refused_gemini(engines):
         await asyncio.sleep(5)
 
     with patch.object(tts, "_edge_synthesize", microsoft), patch.object(tts, "GEMINI_HEAD_START", 0.05):
-        answer_with(engines._gemini, slow)
+        answer_with(engines._geminis[0], slow)
         started = asyncio.get_running_loop().time()
         assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"mp3"
         assert asyncio.get_running_loop().time() - started < 1
-        answer_with(engines._gemini, lambda _: httpx.Response(429, text="quota"))
+        answer_with(engines._geminis[0], lambda _: httpx.Response(429, text="quota"))
         assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"mp3"
-    assert not engines._gemini.is_available()
+    assert not engines._geminis[0].is_available()
 
 
 @pytest.mark.asyncio
@@ -137,9 +139,22 @@ async def test_gemini_gets_a_question_in_one_request_and_rests_after_the_daily_l
             return gemini_reply(b"RIFFwav")
         return httpx.Response(429, json={"error": {"details": [{"quotaId": "RequestsPerDayPerProject-FreeTier"}]}})
 
-    answer_with(engines._gemini, once)
+    answer_with(engines._geminis[0], once)
     with patch.object(tts, "_edge_synthesize", microsoft):
         assert len(await collect("جملة أولى كاملة هنا. وسؤال كامل بعدها؟")) == 1
         assert (await collect("جملة تانية كاملة هنا."))[0].audio_base64
     assert len(calls) == 2
-    assert engines._gemini.paused_until - time.monotonic() > 3000
+    assert engines._geminis[0].paused_until - time.monotonic() > 3000
+
+
+@pytest.mark.asyncio
+async def test_the_second_gemini_model_steps_in_when_the_first_is_busy(engines):
+    answer_with(engines._geminis[0], lambda _: httpx.Response(503, text="high demand"))
+    answer_with(engines._geminis[1], lambda _: gemini_reply(b"RIFFwav"))
+    assert base64.b64decode((await collect("جملة أولى كاملة هنا."))[0].audio_base64) == b"RIFFwav"
+
+
+@pytest.mark.asyncio
+async def test_the_egyptian_sample_needs_no_engine():
+    audio, _ = await tts.generate_full_audio_from_text("أهلاً", "ar-eg")
+    assert len(base64.b64decode(audio)) > 10000
