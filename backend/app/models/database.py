@@ -1,6 +1,6 @@
 import os
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
 # Base URL from environment
@@ -123,3 +123,21 @@ async def get_db():
 
     async with session:
         yield session
+
+
+def add_missing_columns(conn, metadata):
+    """
+    Add nullable columns that the models have and an older database lacks.
+
+    create_all only creates missing tables. Without this, a new column makes every
+    insert into an existing table fail. Nothing is changed or dropped.
+    """
+    inspector = inspect(conn)
+    quote = conn.dialect.identifier_preparer.quote
+    for table in metadata.sorted_tables:
+        existing = {c["name"] for c in inspector.get_columns(table.name)}
+        for column in table.columns:
+            if column.name not in existing and column.nullable:
+                kind = column.type.compile(conn.dialect)
+                conn.execute(text(f"ALTER TABLE {quote(table.name)} ADD COLUMN {quote(column.name)} {kind}"))
+                print(f"[DB] Added column {table.name}.{column.name}")

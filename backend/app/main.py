@@ -28,7 +28,7 @@ import httpx
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.models.database import engine, fallback_to_sqlite
+from app.models.database import add_missing_columns, engine, fallback_to_sqlite
 from app.models.models import Base
 from app.controllers import session_ctrl, ws_ctrl
 from fastapi.responses import JSONResponse
@@ -81,6 +81,12 @@ async def lifespan(app: FastAPI):
             print("SQLite fallback database initialized successfully.")
         except Exception as sqlite_err:
             print(f"[DB Fatal] SQLite fallback initialization failed: {sqlite_err}")
+    else:
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(add_missing_columns, Base.metadata)
+        except Exception as e:
+            print(f"[DB Warning] Could not add missing columns: {e}")
 
     ping_task = asyncio.create_task(background_self_ping())
     yield

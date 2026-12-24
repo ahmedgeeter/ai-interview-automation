@@ -40,7 +40,7 @@ flowchart LR
 | Backend | Python 3.11, FastAPI, WebSockets, LangGraph, SQLAlchemy, Celery, Redis |
 | Frontend | Next.js 16, React 19, TypeScript, browser speech recognition |
 | Models | Groq (`openai/gpt-oss-120b`, then `openai/gpt-oss-20b`), Google Gemini |
-| Voice | ElevenLabs when a key is set, then Edge TTS, then the browser's own voice |
+| Voice | ElevenLabs when a key is set, then Gemini for Egyptian Arabic, then Edge TTS, then the browser's own voice |
 | Delivery | Docker Compose, GitHub Actions, Vercel (frontend), Render (backend) |
 
 ## Run it
