@@ -46,8 +46,8 @@ const PERSONAS = [
   },
   {
     value: "strict",
-    labelEn: "Strict FAANG Lead",
-    labelAr: "مقابلة دقيقة (FAANG)",
+    labelEn: "Strict Tech Lead",
+    labelAr: "قائد تقني صارم",
     descEn: "High-rigor, fast-paced assessment focusing on edge cases, latency & bottlenecks.",
     descAr: "أسئلة ضاغطة ومكثفة، تفحص الحالات الحرجة (Edge cases) ونقاط الاختناق.",
     iconType: "strict"

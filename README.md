@@ -26,7 +26,8 @@ flowchart LR
     E -->|scorecard| F
 ```
 
-- **Turn handling.** Text is streamed as it is written, with audio in chunks. When the candidate interrupts, the running answer is cancelled before the next one starts.
+- **Turn handling.** Text is streamed as it is written, with audio in chunks. When the candidate interrupts, the running answer is cancelled before the next one starts. Each reply carries a turn number, so late audio from an older question is dropped, and a dropped connection picks up where it stopped.
+- **Egyptian Arabic.** The prompt sets a spoken Egyptian register, and a question that slips into formal Arabic is rewritten once. English terms stay in Latin letters on screen and are spelled the way they are said for the Edge voices.
 - **Questions for the role.** A web search at the start gives the model current topics for the job title and the uploaded CV.
 - **Deliberate mistake.** One question contains a wrong technical claim, to see whether the candidate corrects it.
 - **Scoring.** A Celery worker scores the transcript when Redis is configured. Otherwise the API does it in the background. The result is checked against a Pydantic schema, and an invalid one is sent to the next model.
@@ -39,7 +40,7 @@ flowchart LR
 | Backend | Python 3.11, FastAPI, WebSockets, LangGraph, SQLAlchemy, Celery, Redis |
 | Frontend | Next.js 16, React 19, TypeScript, browser speech recognition |
 | Models | Groq (`openai/gpt-oss-120b`, then `openai/gpt-oss-20b`), Google Gemini |
-| Voice | ElevenLabs when a key is set, Edge TTS otherwise |
+| Voice | ElevenLabs when a key is set, then Edge TTS, then the browser's own voice |
 | Delivery | Docker Compose, GitHub Actions, Vercel (frontend), Render (backend) |
 
 ## Run it

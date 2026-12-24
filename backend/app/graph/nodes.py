@@ -248,9 +248,9 @@ async def interviewer_node(state: InterviewState):
 
     if cv_text:
         system_prompt += f"\nCANDIDATE CV & DECLARED EXPERIENCE:\n--- CV START ---\n{cv_text}\n--- CV END ---\n"
-        system_prompt += "\nMICRO1 INTERVIEW PROTOCOL: Cross-reference the candidate's declared projects and tech stack with the Real-Time Industry Blueprint above. Formulate a realistic, highly specific production scenario. Probe if they truly designed the architecture or merely used high-level abstractions.\n"
+        system_prompt += "\nINTERVIEW PROTOCOL: Cross-reference the candidate's declared projects and tech stack with the Real-Time Industry Blueprint above. Formulate a realistic, highly specific production scenario. Probe if they truly designed the architecture or merely used high-level abstractions.\n"
     else:
-        system_prompt += "\nMICRO1 INTERVIEW PROTOCOL: Draw directly from the Real-Time Production Scenarios in the blueprint above. Present a concrete architectural challenge or production incident with realistic constraints (traffic, latency, scale, failure modes) and ask the candidate to explain their solution and trade-offs.\n"
+        system_prompt += "\nINTERVIEW PROTOCOL: Draw directly from the Real-Time Production Scenarios in the blueprint above. Present a concrete architectural challenge or production incident with realistic constraints (traffic, latency, scale, failure modes) and ask the candidate to explain their solution and trade-offs.\n"
     
     if question_count == 0 and len(messages) <= 1:
         session_seed = str(uuid.uuid4())

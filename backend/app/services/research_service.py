@@ -89,7 +89,7 @@ async def generate_rubric(state_input: ResearchState) -> dict:
 
     cv_context_snippet = f"\nCandidate Claimed Experience & Projects:\n{cv_text[:1200]}\n" if cv_text else ""
 
-    prompt = f"""You are a Principal Engineering Bar-Raiser at a top-tier tech enterprise (Micro1 / FAANG level).
+    prompt = f"""You are a principal engineer who designs interviews at a large technology company.
 Based on the current industry production research below, create an ultra-realistic, scenario-based Technical Assessment Blueprint for a {job_title} ({interview_type} focus).
 {cv_context_snippet}
 Industry Research & Production Context:
