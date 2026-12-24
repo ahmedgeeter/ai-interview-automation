@@ -12,6 +12,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage
 from app.models.database import sync_session_maker
 from app.models.models import Evaluation, Session
+from app.services.scorecard_parser import parse_scorecard
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,7 @@ Transcript:
                 temperature=0,
                 api_key=os.getenv("GROQ_API_KEY", "")
             )
-            res = evaluator.invoke([HumanMessage(content=prompt)])
+            return parse_scorecard(evaluator.invoke([HumanMessage(content=prompt)]).content)
         except Exception as e:
             print(f"[Assessor] Primary Groq failed: {e}. Falling back to Gemini...")
             evaluator = ChatGoogleGenerativeAI(
@@ -52,7 +53,7 @@ Transcript:
                 max_retries=1,
                 api_key=os.getenv("GOOGLE_API_KEY", "")
             )
-            res = evaluator.invoke([HumanMessage(content=prompt)])
+            return parse_scorecard(evaluator.invoke([HumanMessage(content=prompt)]).content)
     else:
         try:
             api_key = os.getenv("GOOGLE_API_KEY", "")
@@ -64,7 +65,7 @@ Transcript:
                 max_retries=1,
                 api_key=api_key
             )
-            res = evaluator.invoke([HumanMessage(content=prompt)])
+            return parse_scorecard(evaluator.invoke([HumanMessage(content=prompt)]).content)
         except Exception as e:
             print(f"[Assessor] Primary Gemini failed: {e}. Falling back to Groq {GROQ_EVAL_MODEL}...")
             evaluator = ChatGroq(
@@ -72,14 +73,8 @@ Transcript:
                 temperature=0,
                 api_key=os.getenv("GROQ_API_KEY", "")
             )
-            res = evaluator.invoke([HumanMessage(content=prompt)])
+            return parse_scorecard(evaluator.invoke([HumanMessage(content=prompt)]).content)
 
-
-    content = res.content
-    if "{" in content:
-        content = content[content.find("{"):content.rfind("}")+1]
-        
-    return json.loads(content)
 
 def _save_and_publish_sync(session_id: str, scorecard: dict):
     """Save evaluation to database and publish to Redis pub/sub if available."""
