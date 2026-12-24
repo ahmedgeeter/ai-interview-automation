@@ -12,6 +12,7 @@ import os
 import re
 import time
 import wave
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, NamedTuple, Optional, Tuple
 
 import edge_tts
@@ -21,6 +22,9 @@ from dotenv import load_dotenv
 from app.services.speech_text import speech_text, split_sentences
 
 load_dotenv()
+
+# A recording of the Gemini voice, so the sample button uses none of its quota.
+EGYPTIAN_SAMPLE = Path(__file__).parent.parent / "assets" / "voice_sample_ar_eg.mp3"
 
 # 68MRVrnQAt8vLbu0FCzw is Mamdoh and jsCqWAovK2zikIGpzIma is Tarek, both Egyptian.
 ELEVENLABS_VOICES = {
@@ -39,7 +43,12 @@ VOICE_PROFILES: Dict[str, Dict[str, Any]] = {
 }
 
 # Gemini speaks Egyptian Arabic, which it lists as a language of its own.
-GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+# Each model has its own quota and its own busy times, so the second one steps in
+# with the same voice when the first refuses.
+GEMINI_TTS_MODELS = [
+    os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts"),
+    os.getenv("GEMINI_TTS_BACKUP_MODEL", "gemini-3.8-flash-tts"),
+]
 GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Charon")
 GEMINI_TTS_TIMEOUT = 12.0
 # If Gemini is not done by now, a Microsoft voice starts too and the first one ready wins.
@@ -137,12 +146,16 @@ class ElevenLabsEngine(HttpEngine):
 
 
 class GeminiEngine(HttpEngine):
-    name = "Gemini voice"
     timeout = GEMINI_TTS_TIMEOUT
+
+    def __init__(self, keys: List[str], model: str = GEMINI_TTS_MODELS[0]):
+        super().__init__(keys)
+        self.model = model
+        self.name = f"Gemini voice {model}"
 
     async def _request(self, key, text, language):
         return await self._http().post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent",
             json={
                 "contents": [{"parts": [{"text": text}]}],
                 "generationConfig": {
@@ -179,7 +192,20 @@ def _keys(*names: str) -> List[str]:
 
 # ELEVEN_API_KEY is the name used on the Render service.
 _elevenlabs = ElevenLabsEngine(_keys("ELEVENLABS_API_KEY", "ELEVEN_API_KEY", "ELEVENLABS_API_KEY_FALLBACK"))
-_gemini = GeminiEngine(_keys("GOOGLE_API_KEY"))
+_geminis = [GeminiEngine(_keys("GOOGLE_API_KEY"), model) for model in GEMINI_TTS_MODELS]
+
+
+async def _gemini_speak(text: str, language: str) -> Optional[bytes]:
+    for engine in _geminis:
+        if engine.is_available():
+            audio = await engine.synthesize(speech_text(text, language, latin_terms=True), language)
+            if audio:
+                return audio
+    return None
+
+
+def _gemini_ready() -> bool:
+    return any(engine.is_available() for engine in _geminis)
 
 
 async def _edge_synthesize(text: str, voice: str, rate: str) -> bytes:
@@ -198,10 +224,10 @@ async def _synthesize(text: str, language: str) -> Optional[bytes]:
         audio = await _elevenlabs.synthesize(speech_text(text, language, latin_terms=True), language)
         if audio:
             return audio
-    if language != "ar-eg" or not _gemini.is_available():
+    if language != "ar-eg" or not _gemini_ready():
         return await _microsoft(text, language)
 
-    gemini = asyncio.create_task(_gemini.synthesize(speech_text(text, language, latin_terms=True), language))
+    gemini = asyncio.create_task(_gemini_speak(text, language))
     microsoft = None
     try:
         await asyncio.wait({gemini}, timeout=GEMINI_HEAD_START)
@@ -249,7 +275,7 @@ async def stream_speech(text: str, language: str = "en") -> AsyncGenerator[Speec
             return await _synthesize(sentence, language)
 
     text = (text or "").strip()
-    whole = language == "ar-eg" and _gemini.is_available() and not _elevenlabs.is_available()
+    whole = language == "ar-eg" and _gemini_ready() and not _elevenlabs.is_available()
     sentences = [text] if whole and 0 < len(text) <= GEMINI_MAX_CHARS else split_sentences(text)
     tasks = [asyncio.create_task(speak(s)) for s in sentences]
     try:
@@ -263,5 +289,11 @@ async def stream_speech(text: str, language: str = "en") -> AsyncGenerator[Speec
 
 async def generate_full_audio_from_text(text: str, language: str = "en") -> Tuple[str, int]:
     """One audio clip for the voice sample button."""
-    audio = await _synthesize(text, language) if text and text.strip() else None
+    if language == "ar-eg":
+        audio = None
+        if _elevenlabs.is_available():
+            audio = await _elevenlabs.synthesize(speech_text(text, language, latin_terms=True), language)
+        audio = audio or EGYPTIAN_SAMPLE.read_bytes()
+    else:
+        audio = await _synthesize(text, language) if text and text.strip() else None
     return (base64.b64encode(audio).decode("ascii"), len(text)) if audio else ("", 0)
