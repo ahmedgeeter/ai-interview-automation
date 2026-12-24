@@ -4,20 +4,11 @@ import json
 from pydantic import ValidationError
 
 from app.models.schema import ScorecardPayload
+from app.services.llm_text import content_to_text
 
 
 class ScorecardParseError(ValueError):
     """The reply holds no JSON object that matches ScorecardPayload."""
-
-
-def _reply_text(content) -> str:
-    """LangChain content is a string, or a list of blocks for some models."""
-    if isinstance(content, str):
-        return content
-    return "".join(
-        block if isinstance(block, str) else block.get("text", "")
-        for block in content or []
-    )
 
 
 def parse_scorecard(content) -> dict:
@@ -27,7 +18,7 @@ def parse_scorecard(content) -> dict:
     Code fences, surrounding prose and reasoning text are skipped. The last match
     wins because reasoning models may draft a scorecard before the final one.
     """
-    text = _reply_text(content)
+    text = content_to_text(content)
     decoder = json.JSONDecoder()
     scorecard, reason = None, "no JSON object"
     pos = text.find("{")

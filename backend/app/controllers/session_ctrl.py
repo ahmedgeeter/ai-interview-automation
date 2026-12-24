@@ -181,6 +181,10 @@ async def get_scorecard(session_id: str, db: AsyncSession = Depends(get_db)):
         if eval_record and eval_record.scorecard:
             return eval_record.scorecard
 
+        # The scorecard is being written, so do not start a second evaluation.
+        if session_id in state.evaluating_sessions:
+            return {"status": "pending", "message": "Evaluation generating in background"}
+
         # 2. Check LangGraph checkpoint state
         current_state = {}
         try:
@@ -260,7 +264,7 @@ async def test_voice(lang: str):
     if lang == "ar":
         text = "مرحباً بك، أنا حامد وسأكون محاورك في هذه المقابلة التقنية."
     elif lang == "ar-eg":
-        text = "أهلاً بيك يا باشمهندس، أنا ممدوح وهكون معاك في المقابلة التقنية النهاردة."
+        text = "أهلاً بيك، أنا ممدوح، وهكون معاك في الإنترفيو النهاردة. جاهز نبدأ؟"
     else:
         text = "Hello, I am Brian and I will be conducting your technical interview today."
         

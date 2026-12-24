@@ -1,5 +1,7 @@
 import json
 import asyncio
+import time
+from contextlib import aclosing
 import redis.asyncio as aioredis
 import os
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
@@ -8,8 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.database import get_db
 from app.models.models import TokenUsage
 from app.models import state
-from app.services.agent_service import process_agent_stream, generate_warning_audio, generate_live_scores
-from app.services.tts_service import generate_audio_chunks_from_text
+from app.services.agent_service import process_agent_stream, generate_live_scores
+from app.services.llm_text import content_to_text
+from app.services.tts_service import stream_speech
 from app.workers.assessor import evaluate_candidate
 from app.graph.workflow import graph_app
 
@@ -115,14 +118,77 @@ def interview_finished(values: dict) -> bool:
     reached_limit = values.get("question_count", 0) >= values.get("max_questions", 5)
     return values.get("question_count", 0) > values.get("max_questions", 5) or (reached_limit and last_type == "human")
 
-async def handle_agent_response(websocket: WebSocket, session_id: str, graph_input: dict, session_totals: dict):
+END_MESSAGES = {
+    "ar-eg": "كده خلصنا المقابلة، شكراً ليك. ثواني وتقييمك يكون جاهز.",
+    "ar": "انتهت المقابلة، شكراً لك. جارٍ إعداد تقييمك.",
+    "en": "The interview is over. Your scorecard is being prepared.",
+}
+WARNING_MESSAGES = {
+    "ar-eg": "خد بالك، إنت سبت صفحة المقابلة. ياريت تفضل مركز معانا هنا.",
+    "ar": "يرجى الانتباه، غادرت نافذة المقابلة. نرجو الحفاظ على التركيز.",
+    "en": "Please stay on the interview window. Leaving it was recorded.",
+}
+ERROR_MESSAGES = {
+    "ar-eg": "حصلت مشكلة عندنا. ابعت إجابتك تاني من فضلك.",
+    "ar": "حدث خطأ لدينا. يرجى إرسال إجابتك مرة أخرى.",
+    "en": "Something went wrong on our side. Please send your answer again.",
+}
+
+def localized(messages: dict, language: str) -> str:
+    return messages.get(language, messages["en"])
+
+def message_parts(message) -> tuple:
+    """Type and plain text of a message in the graph state."""
+    if isinstance(message, dict):
+        return message.get("type", ""), content_to_text(message.get("content"))
+    return getattr(message, "type", ""), content_to_text(getattr(message, "content", ""))
+
+async def safe_send(websocket: WebSocket, payload: dict) -> bool:
+    """Send, or return False if the candidate has gone."""
+    try:
+        await websocket.send_json(payload)
+        return True
+    except Exception:
+        return False
+
+async def speak(websocket: WebSocket, text: str, language: str, session_totals: dict, turn_id=None):
+    """
+    Send the voice for a text, then audio_end.
+
+    audio_end always arrives, so the page never waits for a voice that is not
+    coming. A sentence with no audio is sent as text for the browser to read.
+    """
+    turn = {} if turn_id is None else {"turn_id": turn_id}
+    try:
+        async with aclosing(stream_speech(text, language)) as chunks:
+            async for chunk in chunks:
+                if chunk.audio_base64:
+                    event = {"type": "audio_chunk", "audio_base64": chunk.audio_base64}
+                    session_totals["voice"] += len(chunk.text)
+                else:
+                    event = {"type": "audio_text", "text": chunk.text, "language": language}
+                if not await safe_send(websocket, {**event, **turn}):
+                    return
+                await safe_send(websocket, {
+                    "type": "telemetry",
+                    "prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0,
+                    "voice_tokens": len(chunk.text),
+                })
+    except Exception as e:
+        print(f"[TTS] Speech stream failed: {type(e).__name__} {e}")
+    await safe_send(websocket, {"type": "audio_end", **turn})
+
+async def cancel_and_wait(task):
+    """Stop a turn and let it unwind, so two turns never write the graph state at once."""
+    if task and not task.done():
+        task.cancel()
+        await asyncio.wait({task}, timeout=3)
+
+async def handle_agent_response(websocket: WebSocket, session_id: str, graph_input: dict, session_totals: dict, turn_id: int = 0, language: str = "en"):
     """Background task to process LLM and TTS stream."""
     try:
         async def send_delta(delta: str):
-            try:
-                await websocket.send_json({"type": "text_delta", "delta": delta})
-            except Exception:
-                pass
+            await safe_send(websocket, {"type": "text_delta", "delta": delta, "turn_id": turn_id})
 
         new_state, final_text = await process_agent_stream(session_id, graph_input, send_delta)
         # The graph moves to the evaluator once question_count reaches max_questions.
@@ -132,7 +198,7 @@ async def handle_agent_response(websocket: WebSocket, session_id: str, graph_inp
             try:
                 await websocket.send_json({
                     "type": "message",
-                    "content": "The interview has concluded. Generating your scorecard...",
+                    "content": localized(END_MESSAGES, new_state.get("language", language)),
                     "interview_over": True,
                     "question_count": new_state.get("question_count", 0)
                 })
@@ -210,51 +276,28 @@ async def handle_agent_response(websocket: WebSocket, session_id: str, graph_inp
             except Exception:
                 pass
 
-        final_messages = new_state.get("messages", [])
-        if final_messages:
-            last_msg = final_messages[-1]
-            last_msg_content = last_msg.get("content", "") if isinstance(last_msg, dict) else getattr(last_msg, "content", "")
-            
-            # Send the text message first without audio to update UI instantly
-            try:
-                await websocket.send_json({
-                    "type": "message",
-                    "content": last_msg_content,
-                    "question_count": new_state.get("question_count", 0),
-                    "is_warning": False,
-                })
-            except Exception:
-                pass
-            
-            # Stream audio chunks asynchronously
-            if final_text:
-                try:
-                    async for chunk_b64 in generate_audio_chunks_from_text(final_text, language=new_state.get("language", "en")):
-                        try:
-                            await websocket.send_json({
-                                "type": "audio_chunk",
-                                "audio_base64": chunk_b64
-                            })
-                            # voice tokens estimation based on length, simplified
-                            session_totals["voice"] += len(final_text)
-                            await websocket.send_json({
-                                "type": "telemetry",
-                                "prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0,
-                                "voice_tokens": len(final_text) // max(1, len(final_text.split())) # rough estimation per chunk
-                            })
-                        except Exception:
-                            break
-                except Exception as audio_err:
-                    print(f"[TTS] Audio streaming error: {audio_err}")
-
         messages = new_state.get("messages", [])
         if messages and new_state.get("question_count", 0) > 1:
             asyncio.create_task(send_live_eval(websocket, messages, new_state.get("job_title", ""), session_totals))
-            
+
+        if final_text:
+            # The text goes first, so the screen does not wait for the voice.
+            await safe_send(websocket, {
+                "type": "message",
+                "content": final_text,
+                "question_count": new_state.get("question_count", 0),
+                "is_warning": False,
+                "turn_id": turn_id,
+            })
+            await speak(websocket, final_text, new_state.get("language", language), session_totals, turn_id)
+
     except asyncio.CancelledError:
         print(f"Task cancelled for session {session_id} due to interrupt.")
     except Exception as e:
-        print(f"Error in handle_agent_response: {e}")
+        print(f"Error in handle_agent_response: {type(e).__name__} {e}")
+        await safe_send(websocket, {"type": "error", "message": localized(ERROR_MESSAGES, language), "turn_id": turn_id})
+    finally:
+        state.evaluating_sessions.discard(session_id)
 
 @router.websocket("/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSession = Depends(get_db)):
@@ -264,7 +307,35 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSes
         
     session_totals = {"prompt": 0, "completion": 0, "latency_sum": 0, "turns": 0, "voice": 0}
     own_task = None
-    
+    side_tasks = set()
+
+    repeat_task = None
+    new_cheat_signals = 0
+
+    def run_aside(coro):
+        task = asyncio.create_task(coro)
+        side_tasks.add(task)
+        task.add_done_callback(side_tasks.discard)
+        return task
+
+    async def start_turn(graph_input: dict, turn_id: int, language: str, ending: bool = False):
+        nonlocal own_task
+        await cancel_and_wait(repeat_task)
+        await cancel_and_wait(active_session_tasks.get(session_id))
+        if ending:
+            state.evaluating_sessions.add(session_id)
+        own_task = asyncio.create_task(
+            handle_agent_response(websocket, session_id, graph_input, session_totals, turn_id, language)
+        )
+        active_session_tasks[session_id] = own_task
+
+    # A page that reconnects says which turn it is on. Replies carry the turn they
+    # belong to, so the page can drop the ones it no longer wants.
+    try:
+        connect_turn = int(websocket.query_params.get("turn", 0))
+    except ValueError:
+        connect_turn = 0
+
     keep_alive_task = asyncio.create_task(keep_alive(websocket))
     redis_task = asyncio.create_task(redis_listener(websocket, session_id))
         
@@ -289,6 +360,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSes
                 state.pending_sessions[session_id] = initial_config
             else:
                 initial_config = {}
+
+        # An interview lasts minutes, so do not hold a database connection for all of it.
+        await db.close()
 
         if not current_values.get("messages"):
             if not initial_config:
@@ -323,30 +397,27 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSes
                     clean_config["domain_context"] = await fetch_domain_context(session_id, j_title, i_type, cv_t)
 
             lang = initial_config.get("language", "ar-eg")
-            clean_config["messages"] = [{"type": "human", "content": f"Start the interview. Ask the first question now. [LANGUAGE:{lang}]"}]
+            clean_config["messages"] = [{"type": "human", "content": "Start the interview. Ask the first question now."}]
             
-            # Start initial generation task
-            own_task = asyncio.create_task(handle_agent_response(websocket, session_id, clean_config, session_totals))
-            active_session_tasks[session_id] = own_task
+            await start_turn(clean_config, connect_turn, lang)
         else:
-            # Candidate reconnected to existing session: replay last question so UI is instantly live
-            final_messages = current_values.get("messages", [])
-            last_ai = None
-            for m in final_messages:
-                m_type = m.get("type") if isinstance(m, dict) else getattr(m, "type", "")
-                m_content = m.get("content") if isinstance(m, dict) else getattr(m, "content", "")
-                if m_type == "ai":
-                    last_ai = m_content
-            if last_ai:
-                try:
-                    await websocket.send_json({
-                        "type": "message",
-                        "content": last_ai,
-                        "question_count": current_values.get("question_count", 0),
-                        "is_warning": False,
-                    })
-                except Exception:
-                    pass
+            parts = [message_parts(m) for m in current_values["messages"]]
+            last_question = next((text for kind, text in reversed(parts) if kind == "ai"), None)
+            awaiting_reply = parts[-1][0] == "human" and not current_values.get("evaluation_payload")
+            if last_question:
+                # The page asks for the voice (repeat_audio) if this question is new to it.
+                await safe_send(websocket, {
+                    "type": "message",
+                    "content": last_question,
+                    "question_count": current_values.get("question_count", 0),
+                    "is_warning": False,
+                    "replay": True,
+                    "awaiting_reply": awaiting_reply,
+                })
+            if awaiting_reply:
+                # The connection dropped before the reply was ready, so work on it now.
+                ending = current_values.get("question_count", 0) >= current_values.get("max_questions", 5)
+                await start_turn({"latest_cheat_detected": False}, connect_turn, current_values.get("language", "en"), ending)
 
         while True:
             data = await websocket.receive_text()
@@ -355,57 +426,59 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSes
                 payload = json.loads(data)
                 msg_type = payload.get("type", "message")
                 content = payload.get("content", "")
+                turn_id = int(payload.get("turn_id", 0))
             except Exception:
                 msg_type = "message"
                 content = data
+                turn_id = 0
 
             if msg_type == "interrupt":
-                # Handle barge-in: cancel current task and send interrupt event back for acknowledgment
-                if session_id in active_session_tasks and not active_session_tasks[session_id].done():
-                    active_session_tasks[session_id].cancel()
-                try:
-                    await websocket.send_json({"type": "interrupt", "message": "Task cancelled"})
-                except Exception:
-                    pass
+                # Barge-in: the candidate starts talking over the voice.
+                await cancel_and_wait(repeat_task)
+                await cancel_and_wait(active_session_tasks.get(session_id))
+                await safe_send(websocket, {"type": "interrupt", "message": "Task cancelled"})
                 continue
 
             state_resp = await graph_app.aget_state({"configurable": {"thread_id": session_id}})
             current_state = state_resp.values if hasattr(state_resp, 'values') else (state_resp or {})
             
+            language = current_state.get("language") or initial_config.get("language", "en")
+
             if msg_type == "tab_switch":
-                new_cheat = current_state.get("cheat_signals", 0) + 1
-                await graph_app.aupdate_state({"configurable": {"thread_id": session_id}}, {"cheat_signals": new_cheat})
-                
-                language = current_state.get("language", "ar-eg")
-                warning_text = "يرجى الانتباه، تم رصد تبديل للنافذة. نرجو الحفاظ على التركيز في المقابلة." if language.startswith("ar") else "Please remain focused on the interview window. Tab switching has been detected and recorded."
-                audio_b64, voice_tokens = await generate_warning_audio(warning_text, language)
-                session_totals["voice"] += voice_tokens
-                
-                try:
-                    await websocket.send_json({
-                        "type": "message",
-                        "content": warning_text,
-                        "is_warning": True
-                    })
-                    await websocket.send_json({
-                        "type": "audio_chunk",
-                        "audio_base64": audio_b64
-                    })
-                except Exception:
-                    pass
+                # Saved with the next turn: writing the state while a turn runs would be lost.
+                new_cheat_signals += 1
+                warning_text = localized(WARNING_MESSAGES, language)
+                await safe_send(websocket, {"type": "message", "content": warning_text, "is_warning": True})
+                # Not awaited: an answer sent now must not wait for this voice.
+                run_aside(speak(websocket, warning_text, language, session_totals))
                 continue
-                
+
+            if msg_type == "repeat_audio":
+                parts = [message_parts(m) for m in current_state.get("messages", [])]
+                last_question = next((text for kind, text in reversed(parts) if kind == "ai"), None)
+                if last_question:
+                    await cancel_and_wait(repeat_task)
+                    repeat_task = run_aside(speak(websocket, last_question, language, session_totals, turn_id))
+                continue
+
             graph_input = {}
+            ending = False
             if msg_type == "change_language":
-                await graph_app.aupdate_state({"configurable": {"thread_id": session_id}}, {"language": content})
+                if content not in END_MESSAGES:
+                    continue
+                language = content
+                graph_input["language"] = content
                 # Re-asking a question must not use up a question or end the interview.
-                graph_input["question_count"] = max(0, current_state.get("question_count", 0) - 1)
+                asked = current_state.get("question_count", 0)
+                state_messages = current_state.get("messages") or [{}]
+                was_asked = message_parts(state_messages[-1])[0] == "ai"
+                graph_input["question_count"] = max(0, asked - 1) if was_asked else asked
                 lang_name = "English" if content == "en" else "Egyptian Arabic (Ammiya)" if content == "ar-eg" else "Formal Standard Arabic (Fusha)"
                 graph_input["messages"] = [{"type": "human", "content": f"[SYSTEM EVENT: The user has dynamically switched the interface language to {lang_name}. Please briefly acknowledge this change in {lang_name}, and then restate your PREVIOUS question exactly, but translated into {lang_name}. Do NOT evaluate an answer, just translate and re-ask the last question.]"}]
             elif msg_type == "end_interview":
                 graph_input["question_count"] = current_state.get("max_questions", 5) + 1
+                ending = True
             elif msg_type == "message":
-                import time
                 now_ts = time.time()
                 last_ts = session_last_msg_time.get(session_id, 0)
                 if now_ts - last_ts < 0.6:
@@ -414,18 +487,21 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSes
                 session_last_msg_time[session_id] = now_ts
 
                 # Hard truncate candidate message to 2,000 characters to prevent prompt stuffing / token abuse
-                safe_content = (content or "").strip()
+                safe_content = str(content or "").strip()
                 if len(safe_content) > 2000:
                     safe_content = safe_content[:2000]
+                if not safe_content:
+                    continue
                 graph_input["messages"] = [{"type": "human", "content": safe_content}]
+                ending = current_state.get("question_count", 0) >= current_state.get("max_questions", 5)
+            else:
+                continue
 
-            # Cancel any existing active task before starting a new one (to prevent race conditions)
-            if session_id in active_session_tasks and not active_session_tasks[session_id].done():
-                active_session_tasks[session_id].cancel()
+            if new_cheat_signals:
+                graph_input["cheat_signals"] = current_state.get("cheat_signals", 0) + new_cheat_signals
+                new_cheat_signals = 0
+            await start_turn(graph_input, turn_id, language, ending)
 
-            own_task = asyncio.create_task(handle_agent_response(websocket, session_id, graph_input, session_totals))
-            active_session_tasks[session_id] = own_task
-                            
     except WebSocketDisconnect:
         print(f"Client disconnected for session {session_id}")
         if session_totals["turns"] > 0:
@@ -454,6 +530,9 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str, db: AsyncSes
         # After a quick reconnect the registered task belongs to the new socket, so leave it alone.
         if own_task and active_session_tasks.get(session_id) is own_task:
             active_session_tasks.pop(session_id, None)
-        if own_task and not own_task.done():
+        # The page leaves for the scorecard before it is written, so let that finish.
+        if own_task and not own_task.done() and session_id not in state.evaluating_sessions:
             own_task.cancel()
+        for task in list(side_tasks):
+            task.cancel()
         session_last_msg_time.pop(session_id, None)

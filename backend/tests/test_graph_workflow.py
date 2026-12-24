@@ -78,3 +78,21 @@ async def test_evaluator_does_not_invent_scores_when_every_model_fails():
          patch("app.graph.nodes.gemini_evaluator_llm", failing):
         result = await evaluator_node(state)
     assert result["evaluation_payload"] is None
+
+@pytest.mark.asyncio
+async def test_interviewer_node_keeps_candidate_text_out_of_output(capsys, caplog):
+    caplog.set_level("DEBUG", logger="app.graph.nodes")
+    state = {
+        "messages": [HumanMessage(content="private-candidate-answer")],
+        "job_title": "Software Engineer",
+        "question_count": 1,
+        "max_questions": 5,
+        "language": "en"
+    }
+
+    with patch("app.graph.nodes.primary_llm") as mock_primary:
+        mock_primary.ainvoke = AsyncMock(return_value=AIMessage(content="Next question"))
+        await interviewer_node(state)
+
+    assert "private-candidate-answer" not in capsys.readouterr().out
+    assert "private-candidate-answer" not in caplog.text

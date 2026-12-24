@@ -10,7 +10,7 @@ import { unlockAudioContext, isAudioUnlocked } from "@/lib/audioManager";
 import {
   Mic, MicOff, Send, Volume2, VolumeX, Square, Moon, Sun,
   Globe, ChevronDown, Loader2, User, UserCheck, AlertTriangle,
-  BarChart2, Zap, Timer, Activity, ChevronRight, Play, Pause
+  BarChart2, Zap, Timer, Activity, ChevronRight, Play, Pause, RotateCcw
 } from "lucide-react";
 
 // ─── Typing dots ───────────────────────────────────────────────────────────────
@@ -109,15 +109,15 @@ function AudioUnlockSplash({
         <h1 className="text-xl font-black text-slate-900 dark:text-stone-50 mb-2">{jobTitle}</h1>
         <p className="text-sm text-slate-500 dark:text-stone-400 mb-8 leading-relaxed">
           {voiceLang.startsWith("ar")
-            ? `المحاور الصوتي: ${voiceLang === "ar-eg" ? "ممدوح (قائد تقني مصري أصيل)" : "حامد (عربي فصحى)"} — انقر للدخول وبدء الجلسة الصوتية`
-            : "Interviewer: Brian (Senior US Tech Lead) — Click to enter and enable audio playback"}
+            ? `المحاور الصوتي: ${voiceLang === "ar-eg" ? "ممدوح (مصري)" : "حامد (عربي فصحى)"} — اضغط عشان تدخل ويشتغل الصوت`
+            : "Interviewer: Brian (US English) — Click to enter and enable audio playback"}
         </p>
         <button
           onClick={onEnter}
           className="w-full flex items-center justify-center gap-3 bg-slate-900 dark:bg-stone-100 hover:bg-slate-800 dark:hover:bg-stone-200 text-white dark:text-stone-900 font-bold py-4 rounded-xl transition-colors text-sm"
         >
           <Play className="w-4 h-4" />
-          {voiceLang.startsWith("ar") ? "ادخل غرفة المقابلة" : "Enter Interview Room"}
+          {voiceLang.startsWith("ar") ? "ادخل المقابلة" : "Enter Interview Room"}
         </button>
       </div>
     </div>
@@ -142,11 +142,11 @@ export default function InterviewPage() {
 
   const {
     messages, isConnected, isTyping, isAiSpeaking, isListening, isWakingUpServer,
-    questionCount, liveScores, streamingText, sessionConfig,
-    playAudio, flushAudioQueue, turnState,
-    sendMessage, sendEndInterview, changeLanguage,
-    toggleListening, stopListening, stopCurrentAudio, setIsAiSpeaking,
-    isAudioPaused, pauseAudio, resumeAudio, togglePauseAudio,
+    questionCount, liveScores, streamingText, sessionConfig, audioBlocked, interimText, micError,
+    playAudio, processAudioQueue, turnState,
+    sendMessage, sendEndInterview, changeLanguage, repeatQuestion,
+    toggleListening, stopListening, stopCurrentAudio,
+    isAudioPaused, pauseAudio, resumeAudio,
   } = useInterview(sessionId, isVoiceMuted, voiceLang, (t) =>
     setInputValue((prev) => prev + t)
   );
@@ -180,36 +180,43 @@ export default function InterviewPage() {
 
   const [silenceCountdown, setSilenceCountdown] = useState<number | null>(null);
   const isRtl = locale === "ar";
+  const isArabic = voiceLang.startsWith("ar");
 
   const handleSend = useCallback(() => {
     if (!inputValue.trim()) return;
     setSilenceCountdown(null);
-    sendMessage(inputValue);
+    // Keep the text if it could not be sent, for example while reconnecting.
+    if (!sendMessage(inputValue)) return;
     setInputValue("");
     stopListening();
     if (textareaRef.current) textareaRef.current.style.height = "auto";
   }, [inputValue, sendMessage, stopListening]);
 
-  // Voice Activity Detection (VAD): 3-second visual countdown before auto-sending
+  const handleSendRef = useRef(handleSend);
+  useEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
+
+  // Auto-send after 3 seconds of silence. While words are still coming in
+  // (interimText), the candidate is talking, so the countdown must not run.
+  const [autoSendCancelledFor, setAutoSendCancelledFor] = useState<string | null>(null);
+  const countingDown =
+    isListening && !interimText && !!inputValue.trim() && autoSendCancelledFor !== inputValue && turnState === "LISTENING";
   useEffect(() => {
-    if (isListening && inputValue.trim()) {
-      setSilenceCountdown(3);
-      const interval = setInterval(() => {
-        setSilenceCountdown((prev) => {
-          if (prev === null) return null;
-          if (prev <= 1) {
-            clearInterval(interval);
-            handleSend();
-            return null;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-      return () => clearInterval(interval);
-    } else {
+    if (!countingDown) {
       setSilenceCountdown(null);
+      return;
     }
-  }, [inputValue, isListening, handleSend]);
+    let left = 3;
+    setSilenceCountdown(left);
+    const interval = setInterval(() => {
+      left -= 1;
+      setSilenceCountdown(left > 0 ? left : null);
+      if (left <= 0) {
+        clearInterval(interval);
+        handleSendRef.current();
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [countingDown, inputValue]);
 
   // ── AUDIO UNLOCK ──────────────────────────────────────────────────────────────
   const handleEnterRoom = useCallback(async () => {
@@ -217,13 +224,13 @@ export default function InterviewPage() {
     await unlockAudioContext();
     // 2. Mark as unlocked
     setAudioUnlocked(true);
-    // 3. Immediately flush queued audio chunks sequentially
-    flushAudioQueue();
-  }, [flushAudioQueue]);
+    // 3. Play what has already arrived
+    processAudioQueue();
+  }, [processAudioQueue]);
 
   const handleMuteToggle = () => {
     setIsVoiceMuted(!isVoiceMuted);
-    if (!isVoiceMuted) { stopCurrentAudio(); setIsAiSpeaking(false); }
+    if (!isVoiceMuted) stopCurrentAudio();
   };
 
   const toggleTheme = () => {
@@ -241,7 +248,6 @@ export default function InterviewPage() {
   const handleTestVoice = async (e: React.MouseEvent, lang: "en" | "ar" | "ar-eg") => {
     e.stopPropagation();
     handleVoiceLangChange(lang);
-    stopCurrentAudio();
     try {
       const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
       const res = await fetch(`${API_URL}/api/test-voice?lang=${lang}`);
@@ -257,7 +263,6 @@ export default function InterviewPage() {
   const handleStopVoice = (e: React.MouseEvent) => {
     e.stopPropagation();
     stopCurrentAudio();
-    setIsAiSpeaking(false);
   };
 
   const renderLangOption = (langCode: "en" | "ar" | "ar-eg", label: string) => (
@@ -305,7 +310,7 @@ export default function InterviewPage() {
 
         {/* Nav bar */}
         <header className="h-11 border-b border-slate-200 dark:border-stone-800/60 flex items-center justify-between px-5 shrink-0 bg-white/80 dark:bg-stone-950/80 backdrop-blur-sm">
-          <nav className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400 dark:text-stone-600">
+          <nav className="hidden sm:flex items-center gap-1.5 text-[11px] font-semibold text-slate-400 dark:text-stone-600">
             <Link href="/" className="hover:text-slate-700 dark:hover:text-stone-300 transition-colors">AutoHire</Link>
             <ChevronRight className="w-3 h-3" />
             <span className="text-slate-700 dark:text-stone-300">Interview</span>
@@ -325,8 +330,8 @@ export default function InterviewPage() {
                   onClick={isAudioPaused ? resumeAudio : pauseAudio}
                   title={
                     isAudioPaused
-                      ? (voiceLang === "ar-eg" ? "استئناف صوت المحاور (شاكر)" : voiceLang === "ar" ? "استئناف صوت المحاور (حامد)" : "Resume Interviewer Voice (Charlie)")
-                      : (voiceLang === "ar-eg" ? "إيقاف مؤقت لصوت شاكر" : voiceLang === "ar" ? "إيقاف مؤقت لصوت حامد" : "Pause Interviewer Voice (Charlie)")
+                      ? (voiceLang === "ar-eg" ? "استئناف صوت المحاور (ممدوح)" : voiceLang === "ar" ? "استئناف صوت المحاور (حامد)" : "Resume Interviewer Voice (Brian)")
+                      : (voiceLang === "ar-eg" ? "إيقاف مؤقت لصوت ممدوح" : voiceLang === "ar" ? "إيقاف مؤقت لصوت حامد" : "Pause Interviewer Voice (Brian)")
                   }
                   aria-label={isAudioPaused ? "Resume Interviewer Voice" : "Pause Interviewer Voice"}
                   className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-bold transition-all ${
@@ -355,14 +360,14 @@ export default function InterviewPage() {
             <div className="relative">
               <button onClick={() => setShowLangMenu(!showLangMenu)} className="flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-stone-800 text-[11px] font-bold text-slate-600 dark:text-stone-400 hover:bg-slate-100 dark:hover:bg-stone-800 transition-colors">
                 <Globe className="w-3 h-3" />
-                {voiceLang === "en" ? "EN (Charlie)" : voiceLang === "ar-eg" ? "EG (شاكر)" : "AR (حامد)"}
+                {voiceLang === "en" ? "EN (Brian)" : voiceLang === "ar-eg" ? "EG (ممدوح)" : "AR (حامد)"}
                 <ChevronDown className="w-2.5 h-2.5" />
               </button>
               {showLangMenu && (
                 <div className="absolute top-full mt-1 end-0 bg-white dark:bg-stone-900 border border-slate-200 dark:border-stone-800 rounded-lg shadow-xl z-50 overflow-hidden min-w-[210px] p-1">
-                  {renderLangOption("ar-eg", locale === "ar" ? "شاكر · مصري (Tech Lead)" : "Shakir · Egyptian Lead")}
+                  {renderLangOption("ar-eg", locale === "ar" ? "ممدوح · مصري (Tech Lead)" : "Mamdoh · Egyptian Lead")}
                   {renderLangOption("ar", locale === "ar" ? "حامد · عربي فصحى" : "Hamed · Standard Arabic")}
-                  {renderLangOption("en", locale === "ar" ? "تشارلي · إنجليزي تقني" : "Charlie · English Lead")}
+                  {renderLangOption("en", locale === "ar" ? "براين · إنجليزي تقني" : "Brian · English Lead")}
                 </div>
               )}
             </div>
@@ -396,8 +401,8 @@ export default function InterviewPage() {
                 )}
                 <span>
                   {isAudioPaused
-                    ? (voiceLang.startsWith("ar") ? "الصوت متوقف مؤقتاً" : "Audio Paused")
-                    : (voiceLang.startsWith("ar") ? "الذكاء الاصطناعي يتحدث" : "AI Speaking")}
+                    ? (voiceLang.startsWith("ar") ? "الصوت واقف مؤقتاً" : "Audio Paused")
+                    : (voiceLang.startsWith("ar") ? "المحاور بيتكلم" : "AI Speaking")}
                 </span>
                 <div className="flex items-center gap-1 ms-1 ps-1 border-s border-current/20">
                   <button
@@ -424,24 +429,31 @@ export default function InterviewPage() {
                     <div key={i} className="w-1 bg-emerald-500 rounded-sm animate-pulse" style={{ height: `${Math.random() * 60 + 40}%`, animationDuration: `${0.4 + i*0.1}s` }} />
                   ))}
                 </div>
-                {voiceLang === "ar" ? "يستمع لك..." : "Listening..."}
+                {isArabic ? "سامعك..." : "Listening..."}
               </div>
             )}
             {turnState === "THINKING" && (
               <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-100 dark:bg-stone-900 border border-slate-200 dark:border-stone-800 text-slate-500 text-[11px] font-bold">
                 <Loader2 className="w-3 h-3 animate-spin" />
-                {voiceLang === "ar" ? "يفكر..." : "Thinking..."}
+                {isArabic ? "بيفكر..." : "Thinking..."}
               </div>
             )}
             {turnState === "EVALUATING" && (
                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-900/40 text-purple-600 dark:text-purple-400 text-[11px] font-bold">
                <Activity className="w-3 h-3 animate-bounce" />
-               {voiceLang === "ar" ? "يقيّم..." : "Evaluating..."}
+               {isArabic ? "بيقيّم..." : "Evaluating..."}
              </div>
             )}
             <div className="text-[11px] font-mono text-slate-400 dark:text-stone-600 ml-2">
               {limitMode === "time" && timeLeft !== null ? formatTime(timeLeft) : `Q ${questionCount} / ${limitValue}`}
             </div>
+            {/* The side panel, with its own End button, is hidden on small screens. */}
+            <button
+              onClick={sendEndInterview}
+              className="lg:hidden px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-stone-900 text-[11px] font-bold"
+            >
+              {isArabic ? "إنهاء" : "End"}
+            </button>
           </div>
         </div>
 
@@ -452,12 +464,12 @@ export default function InterviewPage() {
               <Loader2 className="w-8 h-8 animate-spin text-blue-500 mb-4" />
               <p className="text-sm font-bold text-slate-700 dark:text-stone-300 mb-2">
                 {isWakingUpServer 
-                  ? (voiceLang === "ar" ? "جاري تهيئة بيئة التقييم وتجهيز المحاور..." : "Initializing interview assessment environment...")
-                  : (voiceLang === "ar" ? "جاري تجهيز السؤال الأول..." : "Preparing first technical question...")}
+                  ? (isArabic ? "جاري تهيئة بيئة التقييم وتجهيز المحاور..." : "Initializing interview assessment environment...")
+                  : (isArabic ? "جاري تجهيز السؤال الأول..." : "Preparing first technical question...")}
               </p>
               {isWakingUpServer && (
                 <p className="text-xs text-slate-400 dark:text-stone-500 max-w-[280px]">
-                  {voiceLang === "ar" 
+                  {isArabic
                     ? "جاري مزامنة سياق التقييم وتحميل المعايير الهندسية، لحظات ونبدأ." 
                     : "Synchronizing assessment context and loading technical benchmarks. Ready in moments."}
                 </p>
@@ -497,13 +509,13 @@ export default function InterviewPage() {
                 <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-ping" />
                 <span>
                   {voiceLang.startsWith("ar")
-                    ? `تم رصد التوقف عن التحدث: سيتم اعتماد الإجابة والإرسال تلقائياً خلال ${silenceCountdown} ثوانٍ...`
+                    ? `سكتّ شوية، هنبعت إجابتك خلال ${silenceCountdown} ثواني...`
                     : `Speech silence detected: Auto-sending your response in ${silenceCountdown}s...`}
                 </span>
               </div>
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setSilenceCountdown(null)}
+                  onClick={() => setAutoSendCancelledFor(inputValue)}
                   className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-stone-800 text-slate-700 dark:text-stone-300 hover:bg-slate-300 dark:hover:bg-stone-700 transition-colors font-medium"
                 >
                   {voiceLang.startsWith("ar") ? "إلغاء التلقائي" : "Cancel"}
@@ -517,9 +529,38 @@ export default function InterviewPage() {
               </div>
             </div>
           )}
+          {audioBlocked && (
+            <button
+              onClick={handleEnterRoom}
+              className="w-full max-w-3xl mx-auto mb-3 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center justify-center gap-2"
+            >
+              <Volume2 className="w-4 h-4" />
+              {isArabic ? "المتصفح وقف الصوت. اضغط هنا عشان تسمع السؤال" : "Your browser blocked the sound. Click to hear the question"}
+            </button>
+          )}
+          {micError && (
+            <p role="alert" className="max-w-3xl mx-auto mb-3 text-xs font-medium text-red-600 dark:text-red-400" dir={isArabic ? "rtl" : "ltr"}>
+              {micError === "denied"
+                ? (isArabic ? "المايك مقفول من المتصفح. اسمح بيه من إعدادات الصفحة، أو اكتب إجابتك." : "The microphone is blocked. Allow it in your browser settings, or type your answer.")
+                : (isArabic ? "التعرف على الصوت مش شغال في المتصفح ده. جرب Chrome، أو اكتب إجابتك." : "Speech recognition is not available here. Try Chrome, or type your answer.")}
+            </p>
+          )}
+          {isListening && interimText && (
+            <p className="max-w-3xl mx-auto mb-2 text-xs text-slate-400 dark:text-stone-500" dir="auto">{interimText}</p>
+          )}
           <div className="flex items-end gap-3 max-w-3xl mx-auto">
             <button
+              onClick={repeatQuestion}
+              disabled={turnState !== "LISTENING" || isVoiceMuted || messages.length === 0}
+              title={isArabic ? "سمعني السؤال تاني" : "Repeat the question"}
+              aria-label={isArabic ? "سمعني السؤال تاني" : "Repeat the question"}
+              className="shrink-0 w-10 h-10 rounded-xl flex items-center justify-center bg-white dark:bg-stone-900 border border-slate-200 dark:border-stone-800 text-slate-400 hover:bg-slate-50 dark:hover:bg-stone-800 disabled:opacity-30 transition-all"
+            >
+              <RotateCcw className="w-4 h-4" />
+            </button>
+            <button
               onClick={toggleListening}
+              aria-label={isListening ? "Stop microphone" : "Start microphone"}
               className={`shrink-0 w-10 h-10 rounded-xl flex items-center justify-center transition-all ${isListening ? "bg-emerald-500 text-white shadow-lg shadow-emerald-500/25" : "bg-white dark:bg-stone-900 border border-slate-200 dark:border-stone-800 text-slate-400 hover:bg-slate-50 dark:hover:bg-stone-800"}`}
             >
               {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
@@ -534,8 +575,8 @@ export default function InterviewPage() {
                   e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
                 }}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSend(); } }}
-                dir="auto" rows={1}
-                placeholder={isListening ? (voiceLang === "ar" ? "يستمع..." : "Listening...") : (voiceLang === "ar" ? "اكتب إجابتك..." : "Type your answer...")}
+                dir={inputValue ? "auto" : isArabic ? "rtl" : "ltr"} rows={1}
+                placeholder={isListening ? (isArabic ? "سامعك..." : "Listening...") : (isArabic ? "اكتب إجابتك..." : "Type your answer...")}
                 className="flex-1 bg-transparent py-2.5 px-4 text-sm font-medium text-slate-900 dark:text-stone-100 focus:outline-none placeholder:text-slate-400 dark:placeholder:text-stone-600 resize-none max-h-[120px]"
               />
               <button onClick={handleSend} disabled={!inputValue.trim()} className="shrink-0 m-1.5 w-8 h-8 rounded-lg bg-slate-900 dark:bg-stone-200 text-white dark:text-stone-900 hover:bg-slate-800 dark:hover:bg-stone-300 disabled:opacity-30 flex items-center justify-center transition-all">
@@ -576,17 +617,17 @@ export default function InterviewPage() {
                     {turnState === "SPEAKING"
                       ? (isAudioPaused
                           ? (voiceLang.startsWith("ar") ? "متوقف مؤقتاً" : "Paused")
-                          : (voiceLang.startsWith("ar") ? "يتحدث الآن" : "Speaking"))
+                          : (voiceLang.startsWith("ar") ? "بيتكلم" : "Speaking"))
                       : turnState === "THINKING"
-                        ? (voiceLang.startsWith("ar") ? "يفكر..." : "Processing...")
+                        ? (voiceLang.startsWith("ar") ? "بيفكر..." : "Processing...")
                         : (voiceLang.startsWith("ar") ? "جاهز" : "Ready")}
                   </div>
                   <div className="text-[10px] text-slate-400 dark:text-stone-600 mt-0.5 font-medium">
                     {voiceLang === "ar-eg"
-                      ? "شاكر · مصري تقني (Shakir · Tech Lead)"
+                      ? "ممدوح · مصري (Mamdoh · Tech Lead)"
                       : voiceLang === "ar"
                       ? "حامد · عربي فصحى (Hamed · Arabic Lead)"
-                      : "Charlie · English Lead"}
+                      : "Brian · English Lead"}
                   </div>
                 </div>
               </div>

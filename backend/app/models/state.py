@@ -15,3 +15,6 @@ global_stats = {
     "total_completion_tokens": 0,
     "total_cost": 0.0
 }
+
+# Sessions whose scorecard is being written right now
+evaluating_sessions = set()

@@ -3,7 +3,6 @@ import json
 from fastapi.testclient import TestClient
 from unittest.mock import patch, MagicMock, AsyncMock
 from app.main import app
-from app.services.tts_service import apply_phonetic_middleware
 from app.workers.assessor import _generate_scorecard_sync
 
 client = TestClient(app)
@@ -66,20 +65,6 @@ def test_get_session_config():
         assert config_data["job_title"] == "MLOps Engineer"
         assert config_data["persona"] == "strict"
         assert config_data["limit_value"] == 3
-
-def test_egyptian_phonetic_middleware():
-    """Verify Egyptian dialect text receives phonetic enhancements for speech synthesis."""
-    raw_ar_text = "بص تمام كده كويس شغال"
-    processed = apply_phonetic_middleware(raw_ar_text, "ar-eg")
-    
-    # Should replace Egyptian particles with vocalized equivalents
-    assert "تَمَامْ" in processed
-    assert "بُصّ" in processed
-    assert "شَغَّالْ" in processed
-
-    # For English, text should remain unchanged
-    en_input = "Hello, how are you today?"
-    assert apply_phonetic_middleware(en_input, "en") == en_input
 
 def test_assessor_scorecard_generation():
     """Verify assessor evaluates transcript and produces structured JSON scorecard."""

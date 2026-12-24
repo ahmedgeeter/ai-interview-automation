@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage
 from app.models.database import sync_session_maker
 from app.models.models import Evaluation, Session
 from app.services.scorecard_parser import parse_scorecard
+from app.services.llm_text import content_to_text, is_control_message
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -108,8 +109,8 @@ def run_evaluation_sync(session_id: str, job_title: str, messages: list) -> dict
         history_msgs = []
         for m in messages:
             m_type = m.get("type", "") if isinstance(m, dict) else getattr(m, "type", "")
-            m_content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
-            if m_type in ("human", "ai") and "TAB_SWITCH_DETECTED" not in m_content:
+            m_content = content_to_text(m.get("content", "") if isinstance(m, dict) else getattr(m, "content", ""))
+            if m_type in ("human", "ai") and not is_control_message(m_content) and "TAB_SWITCH_DETECTED" not in m_content:
                 history_msgs.append(f"{m_type}: {m_content}")
                 
         history = "\n".join(history_msgs)

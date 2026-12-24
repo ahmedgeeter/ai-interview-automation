@@ -112,3 +112,63 @@ def test_changing_language_does_not_use_up_a_question(mock_agent_stream, mock_gr
             websocket.receive_json()
     graph_input = mock_agent_stream.call_args.args[1]
     assert graph_input["question_count"] == 4
+
+
+def _until(websocket, kind):
+    received = []
+    while not received or received[-1]["type"] != kind:
+        received.append(websocket.receive_json())
+        assert len(received) < 30, received
+    return received
+
+
+def _speech(*chunks):
+    async def stream(text, language):
+        for chunk in chunks:
+            yield chunk
+    return patch("app.controllers.ws_ctrl.stream_speech", stream)
+
+
+def test_a_reply_ends_with_audio_end_and_carries_its_turn(mock_agent_stream, mock_graph_state):
+    from app.services.tts_service import SpeechChunk
+
+    with _speech(SpeechChunk("one", "bXAz"), SpeechChunk("two", None)):
+        with client.websocket_connect("/ws/voice_session") as websocket:
+            _until(websocket, "audio_end")
+            websocket.send_json({"type": "message", "content": "My answer", "turn_id": 7})
+            events = _until(websocket, "audio_end")
+    own = [e for e in events if e.get("turn_id") == 7]
+    assert [e["type"] for e in own] == ["message", "audio_chunk", "audio_text", "audio_end"]
+    assert own[2]["text"] == "two"
+
+
+def test_a_failed_turn_tells_the_page(mock_agent_stream, mock_graph_state):
+    mock_agent_stream.side_effect = RuntimeError("boom")
+    with client.websocket_connect("/ws/error_session") as websocket:
+        event = _until(websocket, "error")[-1]
+    assert event["turn_id"] == 0 and "boom" not in event["message"]
+
+
+def test_reconnect_answers_a_message_that_was_left_waiting(mock_agent_stream, mock_graph_state):
+    mock_graph_state.return_value.values = {
+        "messages": [_ai("Q1"), _human("A1")], "question_count": 1, "max_questions": 5, "language": "en",
+    }
+    with _speech():
+        with client.websocket_connect("/ws/waiting_session?turn=3") as websocket:
+            events = _until(websocket, "audio_end")
+    assert events[0]["replay"] and events[0]["awaiting_reply"]
+    assert events[-2]["content"] == "Hello" and events[-2]["turn_id"] == 3
+
+
+def test_tab_switch_is_counted_with_the_next_answer(mock_agent_stream, mock_graph_state):
+    mock_graph_state.return_value.values = {
+        "messages": [_ai("Q1")], "question_count": 1, "max_questions": 5, "language": "en", "cheat_signals": 1,
+    }
+    with _speech():
+        with client.websocket_connect("/ws/tab_session") as websocket:
+            websocket.receive_json()
+            websocket.send_json({"type": "tab_switch"})
+            _until(websocket, "audio_end")
+            websocket.send_json({"type": "message", "content": "A1", "turn_id": 1})
+            _until(websocket, "audio_end")
+    assert mock_agent_stream.call_args.args[1]["cheat_signals"] == 2

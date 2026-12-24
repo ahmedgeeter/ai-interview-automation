@@ -6,7 +6,7 @@ from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
 import os
 
-from app.services.tts_service import generate_full_audio_from_text
+from app.services.llm_text import content_to_text, is_control_message
 
 GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
@@ -17,6 +17,8 @@ _google_key = os.getenv("GOOGLE_API_KEY") or "placeholder_for_import_resilience"
 live_evaluator = ChatGroq(
     model=GROQ_FAST_MODEL,
     temperature=0,
+    timeout=15.0,
+    max_retries=0,
     api_key=_groq_key
 )
 fallback_live_evaluator = ChatGoogleGenerativeAI(
@@ -30,8 +32,8 @@ async def generate_live_scores(messages, job_title) -> Tuple[Dict[str, Any] | No
         history_msgs = []
         for m in messages[-3:]:
             m_type = m.get("type") if isinstance(m, dict) else m.type
-            m_content = m.get("content") if isinstance(m, dict) else m.content
-            if m_type in ("human", "ai"):
+            m_content = content_to_text(m.get("content") if isinstance(m, dict) else m.content)
+            if m_type in ("human", "ai") and not is_control_message(m_content):
                 history_msgs.append(f"{m_type}: {m_content}")
                 
         history = "\n".join(history_msgs)
@@ -46,7 +48,7 @@ async def generate_live_scores(messages, job_title) -> Tuple[Dict[str, Any] | No
             print(f"Groq Live eval error: {e}. Falling back to Gemini...")
             res = await fallback_live_evaluator.ainvoke([HumanMessage(content=prompt)])
             
-        content = res.content
+        content = content_to_text(res.content)
         if "{" in content:
             content = content[content.find("{"):content.rfind("}")+1]
             
@@ -56,13 +58,13 @@ async def generate_live_scores(messages, job_title) -> Tuple[Dict[str, Any] | No
             "completion_tokens": token_usage.get("completion_tokens", 0),
             "total_tokens": token_usage.get("total_tokens", 0),
         }
-        return json.loads(content), tokens
+        raw = json.loads(content)
+        # The page draws these three as 0-100 bars.
+        scores = {k: max(0, min(100, int(raw[k]))) for k in ("technical", "communication", "problem_solving")}
+        return scores, tokens
     except Exception as e:
         print(f"Live eval error: {e}")
         return None, {}
-
-async def generate_warning_audio(text: str, language: str) -> Tuple[str, int]:
-    return await generate_full_audio_from_text(text, language)
 
 from app.graph.workflow import graph_app
 
@@ -83,12 +85,10 @@ async def process_agent_stream(session_id: str, graph_input: Dict[str, Any], sen
         msg_type = last_msg.get("type", "") if isinstance(last_msg, dict) else getattr(last_msg, "type", "")
         if msg_type == "ai":
             content = last_msg.get("content", "") if isinstance(last_msg, dict) else getattr(last_msg, "content", "")
-            if isinstance(content, str) and not content.strip().startswith("{") and not content.strip().startswith("```"):
-                final_text = content
-                # High-speed token streaming for ultra-responsive UI
-                chunk_size = 8
-                for i in range(0, len(final_text), chunk_size):
-                    await send_delta_func(final_text[i:i+chunk_size])
-                    await asyncio.sleep(0.002)
-                    
+            final_text = content_to_text(content)
+            # The model reply arrives whole, so it is sent in small pieces for a typing effect.
+            for i in range(0, len(final_text), 8):
+                await send_delta_func(final_text[i:i + 8])
+                await asyncio.sleep(0.002)
+
     return new_state, final_text

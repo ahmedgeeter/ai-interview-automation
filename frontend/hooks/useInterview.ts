@@ -1,14 +1,13 @@
 "use client";
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { 
-  playMp3Base64, 
-  stopCurrentAudio as stopAudio, 
-  pauseAudio as pauseAudioMgr, 
-  resumeAudio as resumeAudioMgr, 
-  isAudioUnlocked,
-  onAudioUnlocked,
-  unlockAudioContext 
+import {
+  playMp3Base64,
+  speakText,
+  stopCurrentAudio as stopAudio,
+  pauseAudio as pauseAudioMgr,
+  resumeAudio as resumeAudioMgr,
+  unlockAudioContext,
 } from "@/lib/audioManager";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -39,20 +38,27 @@ export interface SessionConfig {
   voice_lang: string;
 }
 
+type VoiceLang = "en" | "ar" | "ar-eg";
+interface VoiceClip { audio?: string; text?: string; language?: string }
+
+const RECOGNITION_LANG: Record<VoiceLang, string> = { en: "en-US", ar: "ar-SA", "ar-eg": "ar-EG" };
+// The server ignores answers that come faster than this.
+const MIN_SEND_GAP_MS = 700;
+
 export type TurnState = "LISTENING" | "THINKING" | "SPEAKING" | "EVALUATING" | "COMPLETED";
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 export function useInterview(
   sessionId: string,
   isVoiceMuted: boolean,
-  voiceLang: "en" | "ar" | "ar-eg",
+  voiceLang: VoiceLang,
   onTranscriptChange: (t: string) => void
 ) {
   const router = useRouter();
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [isConnected, setIsConnected] = useState(false);
-  const [turnState, setTurnState] = useState<TurnState>("LISTENING");
+  const [turnState, setTurnState] = useState<TurnState>("THINKING");
   const [isTyping, setIsTyping] = useState(false);
   const [isAiSpeaking, setIsAiSpeaking] = useState(false);
   const [isAudioPaused, setIsAudioPaused] = useState(false);
@@ -66,12 +72,13 @@ export function useInterview(
     prompt: 0, completion: 0, latency: 0, totalPrompt: 0, totalCompletion: 0, voiceTokens: 0, totalVoiceTokens: 0,
   });
   const [sessionConfig, setSessionConfig] = useState<SessionConfig | null>(null);
-  const [pendingAudio, setPendingAudio] = useState<string | null>(null); 
+  // True when the browser refuses sound until the candidate clicks.
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  // Words heard but not final yet. The candidate is still talking while this is set.
+  const [interimText, setInterimText] = useState("");
+  const [micError, setMicError] = useState<"denied" | "unavailable" | null>(null);
 
-  const turnStateRef = useRef<TurnState>(turnState);
-  useEffect(() => {
-    turnStateRef.current = turnState;
-  }, [turnState]);
+  const turnStateRef = useRef<TurnState>("THINKING");
 
   // Callers pass a new function on every render; the recognizer must not restart for that.
   const onTranscriptChangeRef = useRef(onTranscriptChange);
@@ -84,8 +91,14 @@ export function useInterview(
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const isVoiceMutedRef = useRef(isVoiceMuted);
   const isAudioPausedRef = useRef(false);
-  const audioQueue = useRef<string[]>([]);
+  const audioQueue = useRef<VoiceClip[]>([]);
   const isPlayingAudio = useRef(false);
+  // Every answer starts a turn. Voice and text from an older turn are dropped.
+  const turnRef = useRef(0);
+  const audioDoneRef = useRef(true);
+  const lastSentRef = useRef(0);
+  const lastAiTextRef = useRef("");
+  const unansweredRef = useRef("");
 
   useEffect(() => { isVoiceMutedRef.current = isVoiceMuted; }, [isVoiceMuted]);
 
@@ -103,73 +116,69 @@ export function useInterview(
       .catch(() => {});
   }, [sessionId]);
 
-  // Audio Playback Queue
-  const processAudioQueue = useCallback(async () => {
-    if (isPlayingAudio.current || audioQueue.current.length === 0 || isVoiceMutedRef.current || isAudioPausedRef.current) return;
-    
-    if (!isAudioUnlocked()) {
-      return;
-    }
-
-    const chunk = audioQueue.current.shift();
-    if (!chunk) return;
-
-    isPlayingAudio.current = true;
-    setIsAiSpeaking(true);
-    setTurnState("SPEAKING");
-
-    playMp3Base64(
-      chunk,
-      () => {}, // onStart
-      () => {
-        isPlayingAudio.current = false;
-        if (isAudioPausedRef.current) {
-          // User paused while this chunk was finishing; hold queue
-          return;
-        }
-        if (audioQueue.current.length > 0) {
-          processAudioQueue();
-        } else {
-          setIsAiSpeaking(false);
-          setTurnState("LISTENING");
-        }
-      }
-    );
+  const setTurn = useCallback((next: TurnState) => {
+    // Kept in the ref as well, because socket events can arrive before a render.
+    turnStateRef.current = next;
+    setTurnState(next);
   }, []);
 
-  const queueAudioChunk = useCallback((base64Audio: string) => {
-    if (!base64Audio) return;
-    audioQueue.current.push(base64Audio);
+  const stopListening = useCallback(() => {
+    isListeningRef.current = false;
+    setInterimText("");
+    recognitionRef.current?.stop();
+  }, []);
+
+  /** The voice has nothing left to play, so it is the candidate's turn. */
+  const settleAfterVoice = useCallback(() => {
+    if (isPlayingAudio.current || audioQueue.current.length > 0) return;
+    setIsAiSpeaking(false);
+    if (audioDoneRef.current && turnStateRef.current === "SPEAKING") setTurn("LISTENING");
+  }, [setTurn]);
+
+  const processAudioQueue = useCallback(async () => {
+    if (isPlayingAudio.current || isAudioPausedRef.current) return;
+    isPlayingAudio.current = true;
+    while (audioQueue.current.length > 0 && !isAudioPausedRef.current) {
+      const clip = audioQueue.current[0];
+      // The microphone would hear the interviewer and send that as an answer.
+      stopListening();
+      setIsAiSpeaking(true);
+      const result = clip.audio
+        ? await playMp3Base64(clip.audio)
+        : await speakText(clip.text || "", clip.language || "en");
+      if (result === "blocked") {
+        // Keep the clip. It plays after the next click.
+        setAudioBlocked(true);
+        break;
+      }
+      setAudioBlocked(false);
+      // Stopping empties the queue, so remove only the clip that just played.
+      if (audioQueue.current[0] === clip) audioQueue.current.shift();
+    }
+    isPlayingAudio.current = false;
+    settleAfterVoice();
+  }, [settleAfterVoice, stopListening]);
+
+  const queueClip = useCallback((clip: VoiceClip) => {
+    if (isVoiceMutedRef.current) return;
+    audioQueue.current.push(clip);
     processAudioQueue();
   }, [processAudioQueue]);
 
-  const flushAudioQueue = useCallback(() => {
-    if (!isPlayingAudio.current && audioQueue.current.length > 0) {
-      processAudioQueue();
-    }
-  }, [processAudioQueue]);
+  const playAudio = useCallback((audio: string) => queueClip({ audio }), [queueClip]);
 
-  // Immediately play queued audio as soon as audio context unlocks via user gesture
+  // Sound needs a click first. Any click on the page will do, at any time.
   useEffect(() => {
-    onAudioUnlocked(() => {
-      flushAudioQueue();
-    });
-
     const handleInteraction = async () => {
-      if (!isAudioUnlocked()) {
-        await unlockAudioContext();
-        flushAudioQueue();
-      }
+      if (await unlockAudioContext()) processAudioQueue();
     };
-
-    window.addEventListener("click", handleInteraction, { once: true });
-    window.addEventListener("touchstart", handleInteraction, { once: true });
-
+    window.addEventListener("click", handleInteraction);
+    window.addEventListener("touchend", handleInteraction);
     return () => {
       window.removeEventListener("click", handleInteraction);
-      window.removeEventListener("touchstart", handleInteraction);
+      window.removeEventListener("touchend", handleInteraction);
     };
-  }, [flushAudioQueue]);
+  }, [processAudioQueue]);
 
   const pauseAudio = useCallback(() => {
     pauseAudioMgr();
@@ -177,32 +186,32 @@ export function useInterview(
     setIsAudioPaused(true);
   }, []);
 
-  const resumeAudio = useCallback(async () => {
+  const resumeAudio = useCallback(() => {
     isAudioPausedRef.current = false;
     setIsAudioPaused(false);
-    await resumeAudioMgr();
-    if (!isPlayingAudio.current && audioQueue.current.length > 0) {
-      processAudioQueue();
-    }
+    resumeAudioMgr();
+    processAudioQueue();
   }, [processAudioQueue]);
 
-  const togglePauseAudio = useCallback(() => {
-    if (isAudioPausedRef.current) {
-      resumeAudio();
-    } else {
-      pauseAudio();
-    }
-  }, [pauseAudio, resumeAudio]);
-
-  const stopCurrentAudio = useCallback(() => {
-    stopAudio();
+  const clearVoice = useCallback(() => {
     audioQueue.current = [];
-    isPlayingAudio.current = false;
+    audioDoneRef.current = true;
     isAudioPausedRef.current = false;
     setIsAudioPaused(false);
+    setAudioBlocked(false);
     setIsAiSpeaking(false);
-    setTurnState("LISTENING");
+    stopAudio();
   }, []);
+
+  /** Stop the voice, and tell the server not to send the rest of it. */
+  const stopCurrentAudio = useCallback(() => {
+    const wasSpeaking = turnStateRef.current === "SPEAKING";
+    clearVoice();
+    if (!wasSpeaking) return;
+    turnRef.current += 1;
+    setTurn("LISTENING");
+    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: "interrupt" }));
+  }, [clearVoice, setTurn]);
 
   // Speech Recognition
   useEffect(() => {
@@ -212,27 +221,38 @@ export function useInterview(
     const r = new SR();
     r.continuous = true;
     r.interimResults = true;
-    r.lang = voiceLang.startsWith("ar") ? "ar-SA" : "en-US";
-    r.onstart = () => { setIsListening(true); isListeningRef.current = true; };
+    r.lang = RECOGNITION_LANG[voiceLang];
+    r.onstart = () => { setIsListening(true); setMicError(null); };
     r.onresult = (e: any) => {
-      // Discard input if AI is thinking
-      if (turnStateRef.current === "THINKING") return;
-      
+      // Words from while the interviewer talks or thinks are not an answer.
+      if (!isListeningRef.current || isPlayingAudio.current || turnStateRef.current === "THINKING") return;
+
       let transcript = "";
+      let interim = "";
       for (let i = e.resultIndex; i < e.results.length; ++i) {
         if (e.results[i].isFinal) transcript += e.results[i][0].transcript + " ";
+        else interim += e.results[i][0].transcript;
       }
+      setInterimText(interim);
       if (transcript) onTranscriptChangeRef.current(transcript);
     };
     r.onerror = (e: any) => {
-      if (e.error === "not-allowed") { setIsListening(false); isListeningRef.current = false; }
+      // "no-speech" and "aborted" are normal, and onend starts the microphone again.
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        isListeningRef.current = false;
+        setMicError("denied");
+      } else if (e.error === "audio-capture" || e.error === "network" || e.error === "language-not-supported") {
+        isListeningRef.current = false;
+        setMicError("unavailable");
+      }
     };
     r.onend = () => {
-      if (isListeningRef.current) {
-        try { r.start(); } catch { setIsListening(false); isListeningRef.current = false; }
-      } else {
-        setIsListening(false);
-      }
+      setInterimText("");
+      if (!isListeningRef.current) { setIsListening(false); return; }
+      setTimeout(() => {
+        if (!isListeningRef.current || recognitionRef.current !== r) return;
+        try { r.start(); } catch {}
+      }, 200);
     };
     recognitionRef.current = r;
     return () => {
@@ -245,58 +265,63 @@ export function useInterview(
   }, [voiceLang]);
 
   const toggleListening = useCallback(() => {
-    if (isListening) { isListeningRef.current = false; recognitionRef.current?.stop(); }
-    else { try { recognitionRef.current?.start(); } catch {} }
-  }, [isListening]);
-
-  const stopListening = useCallback(() => {
-    isListeningRef.current = false;
-    recognitionRef.current?.stop();
-  }, []);
-
-  const handleInterrupt = useCallback(() => {
-    audioQueue.current = [];
-    isPlayingAudio.current = false;
+    if (isListeningRef.current) { stopListening(); return; }
+    if (!recognitionRef.current) { setMicError("unavailable"); return; }
+    // Pressing the microphone means the candidate wants to talk now.
     stopCurrentAudio();
-    setTurnState("LISTENING");
-    wsRef.current?.send(JSON.stringify({ type: "interrupt" }));
-  }, [stopCurrentAudio]);
+    isListeningRef.current = true;
+    // If the last session is still closing, start() throws and onend starts it again.
+    try { recognitionRef.current.start(); } catch {}
+  }, [stopCurrentAudio, stopListening]);
 
   const connectWebSocket = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
-    setTurnState("THINKING");
     const WS_URL = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000";
-    const ws = new WebSocket(`${WS_URL}/ws/${sessionId}`);
+    const ws = new WebSocket(`${WS_URL}/ws/${sessionId}?turn=${turnRef.current}`);
     wsRef.current = ws;
 
-    ws.onopen = () => { setIsConnected(true); retryCount.current = 0; setTurnState("LISTENING"); };
+    ws.onopen = () => { setIsConnected(true); retryCount.current = 0; };
 
     ws.onmessage = (event) => {
       try {
         const d = JSON.parse(event.data);
 
-        if (d.type === "ping") {
-          // just ignore ping
-        } else if (d.type === "interrupt") {
-          stopCurrentAudio();
-          setTurnState("LISTENING");
-        } else if (d.type === "text_delta") {
+        // Events without a turn (warnings, telemetry) are always wanted.
+        if (d.turn_id !== undefined && d.turn_id !== turnRef.current) return;
+
+        if (d.type === "text_delta") {
           setIsTyping(false);
           setStreamingText((prev) => prev + d.delta);
 
         } else if (d.type === "message") {
-          setIsTyping(false);
-          setStreamingText("");
-          setTurnState("SPEAKING");
+          if (d.question_count !== undefined) setQuestionCount(d.question_count);
+          // After a reconnect the server repeats the last question. Skip it if it is already here.
+          if (d.replay && d.content === lastAiTextRef.current) {
+            // The answer was sent on a connection that had already died, so send it again.
+            if (!d.awaiting_reply && turnStateRef.current === "THINKING" && unansweredRef.current) {
+              ws.send(JSON.stringify({ type: "message", content: unansweredRef.current, turn_id: turnRef.current }));
+            }
+            return;
+          }
           setMessages((prev) => [
             ...prev,
             { role: d.is_warning ? "system" : "ai", content: d.content, time: now(), isWarning: d.is_warning },
           ]);
-          if (d.audio_base64) queueAudioChunk(d.audio_base64); // legacy fallback
-          if (d.question_count !== undefined) setQuestionCount(d.question_count);
+          if (d.is_warning) return;
+
+          setIsTyping(false);
+          setStreamingText("");
+          lastAiTextRef.current = d.content;
+          unansweredRef.current = "";
+          if (d.awaiting_reply) return;
+          audioDoneRef.current = false;
+          setTurn("SPEAKING");
+          if (d.replay) ws.send(JSON.stringify({ type: "repeat_audio", turn_id: turnRef.current }));
 
           if (d.interview_over) {
-            setTurnState("EVALUATING");
+            clearVoice();
+            stopListening();
+            setTurn("EVALUATING");
             // Smooth auto-redirect to scorecard page
             setTimeout(() => {
               router.push(`/scorecard/${sessionId}`);
@@ -304,9 +329,13 @@ export function useInterview(
           }
 
         } else if (d.type === "audio_chunk") {
-          if (d.audio_base64) queueAudioChunk(d.audio_base64);
+          if (d.audio_base64) queueClip({ audio: d.audio_base64 });
+        } else if (d.type === "audio_text") {
+          queueClip({ text: d.text, language: d.language });
+        } else if (d.type === "audio_end") {
+          audioDoneRef.current = true;
+          settleAfterVoice();
         } else if (d.type === "telemetry") {
-          setIsTyping(false);
           setTelemetry((prev) => ({
             prompt: d.prompt_tokens ?? 0,
             completion: d.completion_tokens ?? 0,
@@ -321,12 +350,14 @@ export function useInterview(
           setLiveScores(d.scores);
 
         } else if (d.type === "evaluation_complete") {
-          setTurnState("COMPLETED");
+          setTurn("COMPLETED");
           router.push(`/scorecard/${sessionId}`);
 
         } else if (d.type === "error") {
           setIsTyping(false);
-          setTurnState("LISTENING");
+          setStreamingText("");
+          setTurn("LISTENING");
+          setMessages((prev) => [...prev, { role: "system", content: d.message, time: now(), isWarning: true }]);
           console.error("[WS] Server error:", d.message);
         }
       } catch (e) {
@@ -336,6 +367,9 @@ export function useInterview(
 
     ws.onclose = () => {
       setIsConnected(false);
+      // No more voice is coming on this connection.
+      audioDoneRef.current = true;
+      settleAfterVoice();
       if (turnStateRef.current === "EVALUATING" || turnStateRef.current === "COMPLETED") return;
       const delay = Math.min(1000 * 2 ** retryCount.current, 30000);
       reconnectTimeoutRef.current = setTimeout(() => {
@@ -347,7 +381,7 @@ export function useInterview(
     ws.onerror = (e) => {
       console.error("[WS] Error:", e);
     };
-  }, [sessionId, now, queueAudioChunk, router, stopCurrentAudio]);
+  }, [sessionId, now, queueClip, router, clearVoice, settleAfterVoice, setTurn, stopListening]);
 
   // Intelligent wake-up indicator: only display if initial connection takes > 4s
   useEffect(() => {
@@ -397,50 +431,72 @@ export function useInterview(
         wsRef.current = null;
       }
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+      audioQueue.current = [];
       stopAudio();
     };
   }, [sessionId, connectWebSocket]);
 
+  /** Returns false if the answer was not sent, so the page can keep it. */
   const sendMessage = useCallback(
-    (content: string) => {
-      if (!content.trim() || wsRef.current?.readyState !== WebSocket.OPEN) return;
-      
-      // Stop and clear any existing audio queue completely when candidate speaks/submits
-      audioQueue.current = [];
-      isPlayingAudio.current = false;
-      stopCurrentAudio();
+    (content: string): boolean => {
+      if (!content.trim() || wsRef.current?.readyState !== WebSocket.OPEN) return false;
+      if (turnStateRef.current === "EVALUATING" || turnStateRef.current === "COMPLETED") return false;
+      if (Date.now() - lastSentRef.current < MIN_SEND_GAP_MS) return false;
+      lastSentRef.current = Date.now();
 
-      setTurnState("THINKING");
+      turnRef.current += 1;
+      unansweredRef.current = content;
+      clearVoice();
+      setTurn("THINKING");
       setMessages((prev) => [...prev, { role: "user", content, time: now() }]);
       setIsTyping(true);
       setStreamingText("");
-      wsRef.current.send(JSON.stringify({ type: "message", content }));
+      wsRef.current.send(JSON.stringify({ type: "message", content, turn_id: turnRef.current }));
+      return true;
     },
-    [now, stopCurrentAudio]
+    [now, clearVoice, setTurn]
   );
 
   const sendEndInterview = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      setTurnState("EVALUATING");
-      wsRef.current.send(JSON.stringify({ type: "end_interview" }));
+      turnRef.current += 1;
+      clearVoice();
+      stopListening();
+      setTurn("EVALUATING");
+      wsRef.current.send(JSON.stringify({ type: "end_interview", turn_id: turnRef.current }));
       setIsTyping(true);
       // Failsafe auto-redirect after 3.5 seconds
       setTimeout(() => {
         router.push(`/scorecard/${sessionId}`);
       }, 3500);
     }
-  }, [router, sessionId]);
+  }, [router, sessionId, clearVoice, stopListening, setTurn]);
 
-  const changeLanguage = useCallback((lang: "en" | "ar" | "ar-eg") => {
-    if (wsRef.current?.readyState === WebSocket.OPEN)
-      wsRef.current.send(JSON.stringify({ type: "change_language", content: lang }));
-  }, []);
+  const changeLanguage = useCallback((lang: VoiceLang) => {
+    if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+    turnRef.current += 1;
+    clearVoice();
+    setTurn("THINKING");
+    setIsTyping(true);
+    setStreamingText("");
+    wsRef.current.send(JSON.stringify({ type: "change_language", content: lang, turn_id: turnRef.current }));
+  }, [clearVoice, setTurn]);
+
+  /** Hear the last question again. */
+  const repeatQuestion = useCallback(() => {
+    if (wsRef.current?.readyState !== WebSocket.OPEN || turnStateRef.current !== "LISTENING") return;
+    turnRef.current += 1;
+    clearVoice();
+    stopListening();
+    audioDoneRef.current = false;
+    setTurn("SPEAKING");
+    wsRef.current.send(JSON.stringify({ type: "repeat_audio", turn_id: turnRef.current }));
+  }, [clearVoice, stopListening, setTurn]);
 
   return {
     messages, isConnected, isTyping, turnState, isAiSpeaking, isListening, isWakingUpServer,
-    questionCount, liveScores, telemetry, streamingText, sessionConfig, pendingAudio, setPendingAudio,
-    sendMessage, sendEndInterview, changeLanguage, handleInterrupt, playAudio: queueAudioChunk,
-    flushAudioQueue, toggleListening, stopListening, stopCurrentAudio, setIsAiSpeaking,
-    isAudioPaused, pauseAudio, resumeAudio, togglePauseAudio
+    questionCount, liveScores, telemetry, streamingText, sessionConfig, audioBlocked, interimText, micError,
+    sendMessage, sendEndInterview, changeLanguage, repeatQuestion, playAudio, processAudioQueue,
+    toggleListening, stopListening, stopCurrentAudio, isAudioPaused, pauseAudio, resumeAudio,
   };
 }
