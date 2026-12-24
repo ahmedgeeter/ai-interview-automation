@@ -91,7 +91,8 @@ fallback_evaluator_llm = _groq(GROQ_FALLBACK_MODEL, 0.1, 4000, 60.0, 1)
 gemini_llm = ChatGoogleGenerativeAI(
     model=GEMINI_MODEL_NAME,
     temperature=0.7,
-    timeout=15.0,
+    # Google accepts no deadline under 10 seconds.
+    timeout=10.0,
     max_retries=1,
     api_key=_google_key
 )
