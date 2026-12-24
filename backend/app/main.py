@@ -28,7 +28,6 @@ import httpx
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.models import state
 from app.models.database import engine, fallback_to_sqlite
 from app.models.models import Base
 from app.controllers import session_ctrl, ws_ctrl
@@ -96,7 +95,7 @@ async def global_exception_handler(request, exc):
     traceback.print_exc()
     response = JSONResponse(
         status_code=500,
-        content={"detail": f"Internal Server Error: {str(exc)}"}
+        content={"detail": "Internal Server Error"}
     )
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "*"

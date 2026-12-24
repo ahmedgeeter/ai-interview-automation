@@ -1,8 +1,7 @@
+import json
 import pytest
 from fastapi.testclient import TestClient
-from fastapi.websockets import WebSocketDisconnect
 from unittest.mock import patch, AsyncMock
-import json
 
 from app.main import app
 
@@ -61,3 +60,55 @@ def test_websocket_message_triggers_llm(mock_agent_stream, mock_graph_state):
                 found_message = True
                 break
         assert found_message, "Did not receive message response"
+
+
+def _ai(text):
+    return {"type": "ai", "content": text}
+
+
+def _human(text):
+    return {"type": "human", "content": text}
+
+
+def test_interview_finishes_after_the_last_answer():
+    from app.controllers.ws_ctrl import interview_finished
+
+    # Question 5 of 5 was asked and waits for an answer.
+    assert not interview_finished({"messages": [_ai("Q5")], "question_count": 5, "max_questions": 5})
+    # The answer arrived and the graph ran the evaluator, so no new question follows it.
+    assert interview_finished({"messages": [_ai("Q5"), _human("A5")], "question_count": 5, "max_questions": 5})
+    # The candidate ended the interview early.
+    assert interview_finished({"messages": [_ai("Q2")], "question_count": 6, "max_questions": 5})
+
+
+def test_last_answer_sends_the_scorecard(mock_agent_stream, mock_graph_state):
+    scorecard = {"technical_depth": 70, "final_recommendation": "Hire"}
+    mock_agent_stream.return_value = (
+        {
+            "messages": [_ai("Q5"), _human("A5")],
+            "question_count": 5,
+            "max_questions": 5,
+            "evaluation_payload": scorecard,
+        },
+        "",
+    )
+    with client.websocket_connect("/ws/finish_session") as websocket:
+        websocket.send_text(json.dumps({"type": "message", "content": "A5"}))
+        received = []
+        for _ in range(8):
+            received.append(websocket.receive_json())
+            if received[-1]["type"] == "evaluation_complete":
+                break
+    assert received[-1] == {"type": "evaluation_complete", "scorecard": scorecard}
+    assert any(m.get("interview_over") for m in received)
+
+
+def test_changing_language_does_not_use_up_a_question(mock_agent_stream, mock_graph_state):
+    mock_graph_state.return_value.values = {"messages": [_ai("Q5")], "question_count": 5, "max_questions": 5}
+    with patch("app.controllers.ws_ctrl.graph_app.aupdate_state", new_callable=AsyncMock):
+        with client.websocket_connect("/ws/language_session") as websocket:
+            websocket.receive_json()  # the last question, replayed on connect
+            websocket.send_text(json.dumps({"type": "change_language", "content": "en"}))
+            websocket.receive_json()
+    graph_input = mock_agent_stream.call_args.args[1]
+    assert graph_input["question_count"] == 4

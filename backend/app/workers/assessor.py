@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import redis
 from dotenv import load_dotenv
@@ -9,13 +10,17 @@ load_dotenv()
 from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage
-from sqlalchemy import select
-from app.models.database import async_session_maker, sync_session_maker
+from app.models.database import sync_session_maker
 from app.models.models import Evaluation, Session
 from app.workers.celery_app import celery_app
 
-GROQ_EVAL_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
-GEMINI_EVAL_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+logger = logging.getLogger(__name__)
+
+# Seconds to wait for a worker before evaluating in this process.
+CELERY_RESULT_TIMEOUT = float(os.getenv("CELERY_RESULT_TIMEOUT", "90"))
+
+GROQ_EVAL_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GEMINI_EVAL_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 
 def _generate_scorecard_sync(job_title: str, history: str) -> dict:
@@ -94,8 +99,8 @@ def _save_and_publish_sync(session_id: str, scorecard: dict):
 
     # 2. Publish to Redis for WebSocket client (if Redis is running)
     try:
-        redis_url = os.getenv("CELERY_BROKER_URL", "redis://redis:6379/0")
-        if "redis:6379" not in redis_url or os.getenv("DOCKER_CONTAINER"):
+        redis_url = os.getenv("CELERY_BROKER_URL")
+        if redis_url:
             r = redis.from_url(redis_url, socket_connect_timeout=1.0)
             r.publish(f"autohire_eval_{session_id}", json.dumps(scorecard))
             r.close()
@@ -114,7 +119,7 @@ def run_evaluation_sync(session_id: str, job_title: str, messages: list) -> dict
                 
         history = "\n".join(history_msgs)
         if not history:
-            history = "Candidate participated in technical interview."
+            return {"error": "No transcript to evaluate"}
 
         scorecard = _generate_scorecard_sync(job_title, history)
         _save_and_publish_sync(session_id, scorecard)
@@ -131,25 +136,31 @@ def evaluate_candidate_task(self, session_id: str, job_title: str, messages: lis
         raise self.retry(exc=Exception(res["error"]), countdown=5)
     return res
 
-async def evaluate_candidate(session_id: str, job_title: str, messages: list):
-    """
-    Dispatcher: Always computes and returns the scorecard dict reliably.
-    If Redis/Celery is unavailable (e.g. running outside Docker), runs immediately
-    in executor without blocking or dropping.
-    """
-    broker_url = os.getenv("CELERY_BROKER_URL", "")
-    use_celery = "redis:6379" not in broker_url and bool(broker_url)
+def _run_on_worker(session_id: str, job_title: str, messages: list) -> dict:
+    """Queue the evaluation on Celery and wait for the scorecard."""
+    task = evaluate_candidate_task.apply_async(args=[session_id, job_title, messages], retry=False)
+    logger.info("Queued evaluation task %s for session %s", task.id, session_id)
+    try:
+        return task.get(timeout=CELERY_RESULT_TIMEOUT)
+    except Exception:
+        # Stop a late worker from saving a second scorecard.
+        task.revoke()
+        raise
 
-    if use_celery:
-        try:
-            task = evaluate_candidate_task.apply_async(args=[session_id, job_title, messages], connect_timeout=1.0)
-            print(f"[Assessor] Dispatched Celery task ID: {task.id} for session: {session_id}")
-            return {"status": "queued", "task_id": task.id}
-        except Exception as e:
-            print(f"[Assessor] Celery dispatch failed ({e}). Running in executor...")
 
-    # Run directly in thread pool executor with high performance
+async def evaluate_candidate(session_id: str, job_title: str, messages: list) -> dict:
+    """
+    Return the scorecard for a finished interview.
+
+    With CELERY_BROKER_URL set, the evaluation runs on a Celery worker. Without a
+    broker, or if the queue or worker fails, it runs in this process. Both paths
+    use a thread, so the event loop stays free.
+    """
     loop = asyncio.get_running_loop()
+    if os.getenv("CELERY_BROKER_URL"):
+        try:
+            return await loop.run_in_executor(None, _run_on_worker, session_id, job_title, messages)
+        except Exception as e:
+            logger.warning("Celery evaluation failed (%s). Running it in this process.", type(e).__name__)
+
     return await loop.run_in_executor(None, run_evaluation_sync, session_id, job_title, messages)
-
-

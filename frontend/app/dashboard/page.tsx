@@ -43,6 +43,8 @@ export default function DashboardPage() {
   useEffect(() => {
     if (typeof window === "undefined") return;
 
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
     const connectWebSocket = () => {
       const WS_URL = process.env.NEXT_PUBLIC_WS_URL || "wss://ai-interview-automation.onrender.com";
       // Ensure we hit localhost in dev if not set properly, fallback handling:
@@ -81,14 +83,18 @@ export default function DashboardPage() {
       };
 
       ws.onclose = () => {
-        setTimeout(connectWebSocket, 3000); // Reconnect
+        retryTimer = setTimeout(connectWebSocket, 3000);
       };
     };
 
     connectWebSocket();
 
     return () => {
-      if (wsRef.current) wsRef.current.close();
+      clearTimeout(retryTimer);
+      if (wsRef.current) {
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+      }
     };
   }, []);
 

@@ -15,8 +15,12 @@ from app.models import state
 
 load_dotenv()
 
-FAST_MODEL = os.getenv("GROQ_FAST_MODEL", os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+# The search alone may take 2 seconds, and the model call follows it.
+RESEARCH_TIMEOUT = 8.0
+MAX_CACHED_RUBRICS = 200
 
 class ResearchState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], operator.add]
@@ -29,11 +33,7 @@ class ResearchState(TypedDict):
 
 async def generate_search_query(state_input: ResearchState) -> dict:
     job_title = state_input.get("job_title", "Software Engineer")
-    interview_type = state_input.get("interview_type", "technical")
     cv_text = state_input.get("cv_text") or ""
-
-    # Determine seniority from job title
-    seniority = "senior" if any(w in job_title.lower() for w in ["senior", "lead", "staff", "principal", "architect"]) else "standard"
 
     # If CV provided, extract prominent technology keywords
     cv_keywords = []
@@ -169,23 +169,20 @@ RUBRIC_CACHE: dict = {
 async def fetch_domain_context(session_id: str, job_title: str, interview_type: str, cv_text: str = "") -> str:
     """
     Executes real-time web research and scenario rubric generation using LangGraph.
-    Provides sub-millisecond responses on cache hit and rapid ~1.5s execution on cold start.
+    Results for a role are cached. Results based on a CV are not.
     Updates the session state so Question 1 is immediately grounded in real production context.
     """
     cache_key = f"{job_title.lower().strip()}::{interview_type.lower().strip()}"
-    if cv_text:
-        # Include a fast hash of CV text in the cache key to differentiate candidates
-        cache_key += f"::cv_{hash(cv_text[:300])}"
 
     # 1. Instant Cache Hit
-    if cache_key in RUBRIC_CACHE:
+    if not cv_text and cache_key in RUBRIC_CACHE:
         cached_context = RUBRIC_CACHE[cache_key]
         if session_id in state.pending_sessions:
             state.pending_sessions[session_id]["domain_context"] = cached_context
         print(f"[Research Cache HIT] Loaded instantly for session {session_id[:8]} ({job_title})")
         return cached_context
 
-    # 2. Execute Live LangGraph Research with strict 2.5s ceiling
+    # 2. Search and build the rubric, within RESEARCH_TIMEOUT
     try:
         t0 = asyncio.get_event_loop().time()
         result = await asyncio.wait_for(
@@ -195,13 +192,14 @@ async def fetch_domain_context(session_id: str, job_title: str, interview_type: 
                 "cv_text": cv_text,
                 "messages": []
             }),
-            timeout=2.5
+            timeout=RESEARCH_TIMEOUT
         )
         domain_context = result.get("domain_context", "")
         duration = asyncio.get_event_loop().time() - t0
         print(f"[Research Graph Completed] in {duration:.2f}s for {job_title}")
 
-        RUBRIC_CACHE[cache_key] = domain_context
+        if not cv_text and len(RUBRIC_CACHE) < MAX_CACHED_RUBRICS:
+            RUBRIC_CACHE[cache_key] = domain_context
         if session_id in state.pending_sessions:
             state.pending_sessions[session_id]["domain_context"] = domain_context
         return domain_context
@@ -211,7 +209,6 @@ async def fetch_domain_context(session_id: str, job_title: str, interview_type: 
             f"Production engineering assessment for {job_title}: "
             "Focus on real-world system design, trade-offs, edge cases, distributed scaling, and fault tolerance."
         )
-        RUBRIC_CACHE[cache_key] = fallback
         if session_id in state.pending_sessions:
             state.pending_sessions[session_id]["domain_context"] = fallback
         return fallback

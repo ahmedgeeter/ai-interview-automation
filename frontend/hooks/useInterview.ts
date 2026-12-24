@@ -73,6 +73,10 @@ export function useInterview(
     turnStateRef.current = turnState;
   }, [turnState]);
 
+  // Callers pass a new function on every render; the recognizer must not restart for that.
+  const onTranscriptChangeRef = useRef(onTranscriptChange);
+  useEffect(() => { onTranscriptChangeRef.current = onTranscriptChange; }, [onTranscriptChange]);
+
   const wsRef = useRef<WebSocket | null>(null);
   const recognitionRef = useRef<any>(null);
   const isListeningRef = useRef(false);
@@ -212,13 +216,13 @@ export function useInterview(
     r.onstart = () => { setIsListening(true); isListeningRef.current = true; };
     r.onresult = (e: any) => {
       // Discard input if AI is thinking
-      if (turnState === "THINKING") return;
+      if (turnStateRef.current === "THINKING") return;
       
       let transcript = "";
       for (let i = e.resultIndex; i < e.results.length; ++i) {
         if (e.results[i].isFinal) transcript += e.results[i][0].transcript + " ";
       }
-      if (transcript) onTranscriptChange(transcript);
+      if (transcript) onTranscriptChangeRef.current(transcript);
     };
     r.onerror = (e: any) => {
       if (e.error === "not-allowed") { setIsListening(false); isListeningRef.current = false; }
@@ -231,8 +235,14 @@ export function useInterview(
       }
     };
     recognitionRef.current = r;
-    return () => { try { r.stop(); } catch {} };
-  }, [voiceLang, onTranscriptChange, turnState]);
+    return () => {
+      // Without this, onend restarts the old recognizer after it is replaced.
+      r.onend = null;
+      isListeningRef.current = false;
+      setIsListening(false);
+      try { r.stop(); } catch {}
+    };
+  }, [voiceLang]);
 
   const toggleListening = useCallback(() => {
     if (isListening) { isListeningRef.current = false; recognitionRef.current?.stop(); }
@@ -285,7 +295,7 @@ export function useInterview(
           if (d.audio_base64) queueAudioChunk(d.audio_base64); // legacy fallback
           if (d.question_count !== undefined) setQuestionCount(d.question_count);
 
-          if (d.content && (d.content.includes("concluded") || d.content.includes("scorecard"))) {
+          if (d.interview_over) {
             setTurnState("EVALUATING");
             // Smooth auto-redirect to scorecard page
             setTimeout(() => {
@@ -380,8 +390,12 @@ export function useInterview(
   useEffect(() => {
     if (sessionId) connectWebSocket();
     return () => {
-      wsRef.current?.close();
-      wsRef.current = null;
+      if (wsRef.current) {
+        // Leaving the page is not a dropped connection, so do not reconnect.
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+        wsRef.current = null;
+      }
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       stopAudio();
     };

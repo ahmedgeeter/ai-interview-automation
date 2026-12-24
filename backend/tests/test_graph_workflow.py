@@ -60,3 +60,21 @@ async def test_evaluator_node():
         assert "evaluation_payload" in result
         assert result["evaluation_payload"]["technical_depth"] == 80
         assert result["evaluation_payload"]["final_recommendation"] == "Hire"
+
+
+@pytest.mark.asyncio
+async def test_evaluator_does_not_invent_scores_when_every_model_fails():
+    state = {
+        "messages": [HumanMessage(content="I would add an index and measure the query plan before and after the change.")],
+        "job_title": "Backend Engineer",
+        "question_count": 5,
+        "language": "en",
+    }
+    failing = MagicMock()
+    failing.ainvoke = AsyncMock(side_effect=Exception("API Error"))
+    failing.with_structured_output.return_value = failing
+    with patch("app.graph.nodes.primary_evaluator_llm", failing), \
+         patch("app.graph.nodes.fallback_evaluator_llm", failing), \
+         patch("app.graph.nodes.gemini_evaluator_llm", failing):
+        result = await evaluator_node(state)
+    assert result["evaluation_payload"] is None

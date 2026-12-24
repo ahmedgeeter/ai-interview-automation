@@ -6,11 +6,10 @@ from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
 import os
 
-from app.models import state
 from app.services.tts_service import generate_full_audio_from_text
 
-GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "llama-3.1-8b-instant")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
 _groq_key = os.getenv("GROQ_API_KEY") or "gsk_placeholder_for_import_resilience"
 _google_key = os.getenv("GOOGLE_API_KEY") or "placeholder_for_import_resilience"
@@ -36,7 +35,8 @@ async def generate_live_scores(messages, job_title) -> Tuple[Dict[str, Any] | No
                 history_msgs.append(f"{m_type}: {m_content}")
                 
         history = "\n".join(history_msgs)
-        if not history: return None
+        if not history:
+            return None, {}
         
         prompt = f"Evaluate the latest response for a {job_title} role. Output strictly JSON with keys: technical, communication, problem_solving (values 0-100). Transcript:\n{history}"
         

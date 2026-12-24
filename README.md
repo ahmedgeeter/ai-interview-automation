@@ -1,6 +1,6 @@
 # AutoHire: Autonomous Multimodal Technical Interview System
 
-AutoHire is a production-grade, real-time autonomous technical interviewer engineered to conduct rigorous, multi-modal engineering assessments. Built on LangGraph state machines, ultra-low-latency LLM inference (Groq Qwen-3.8-27b with Google Gemini Flash fallback), full-duplex WebSockets, and asynchronous evaluation pipelines, the platform mirrors an engineering lead assessment with sub-second response latency.
+AutoHire is an independent project: a real-time AI technical interviewer that works by voice and text. Built on LangGraph state machines, LLM inference (Groq gpt-oss-120b with a smaller Groq model and Google Gemini Flash as fallbacks), full-duplex WebSockets, and asynchronous evaluation pipelines, it asks questions, adapts to the answers and scores the interview.
 
 The system supports specialized language engines, including English and professional Egyptian Arabic Technical Dialect (combining authentic regional tech-lead phrasing with Latin-script technical identifiers), live domain research, anti-cheat proctoring, and comprehensive candidate evaluation.
 
@@ -33,8 +33,8 @@ flowchart TB
     end
 
     subgraph InferenceLayer["High-Speed Inference & Voice"]
-        GroqEngine["Primary LLM: Groq Qwen-3.8-27b"]
-        GeminiEngine["Fallback LLM: Gemini 2.5 Flash"]
+        GroqEngine["Primary LLM: Groq gpt-oss-120b"]
+        GeminiEngine["Fallback LLM: Gemini 3.8 Flash"]
         TTS["Edge-TTS / ElevenLabs Audio Pipeline"]
         LangfuseTracing["Langfuse Observability & Tracing"]
     end
@@ -76,8 +76,8 @@ flowchart TB
 - **Backend Application Gateway:** FastAPI with Python 3.11, Uvicorn ASGI server, supporting asynchronous WebSockets and non-blocking I/O.
 - **State Machine & Graph Orchestration:** LangGraph and LangChain Core for deterministic state transitions, message tracking, dynamic rubric comparison, and execution checkpoints.
 - **Inference Hardware & Providers:**
-  - Primary Conversational Engine: Groq LPU Cloud running `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` for sub-300ms Time-To-First-Token (TTFT).
-  - Fallback Engine: Google Gemini 2.5 Flash with automatic cross-provider retry logic.
+  - Primary Conversational Engine: Groq, `openai/gpt-oss-120b` by default (`GROQ_MODEL`), then `openai/gpt-oss-20b` (`GROQ_FALLBACK_MODEL`).
+  - Fallback Engine: Google Gemini 3.8 Flash (`GEMINI_MODEL`).
 - **Audio Processing & Speech Synthesis:** Decoupled phonetic middleware with streaming Base64 audio delivery via Edge-TTS (`ar-EG-ShakirNeural`) and ElevenLabs.
 - **Document Processing & Upload Security:** Modern `pypdf` with strict binary magic bytes validation (`%PDF-`, `PK\x03\x04`) preventing MIME spoofing.
 - **Database & Persistence:** SQLAlchemy 2.0 with asynchronous drivers (`asyncpg` for PostgreSQL, `aiosqlite` for SQLite zero-config local fallback).
@@ -103,7 +103,7 @@ The interview workspace supports full-duplex WebSocket communication:
 - If the candidate interrupts (barge-in) or submits an answer while speech is playing, the backend cancels the active audio task immediately, discards obsolete queue items, and processes the new turn without state race conditions.
 
 ### Comprehensive Candidate Rubric (Async Evaluation)
-Upon interview completion, transcript evaluation is processed asynchronously to avoid blocking user connections:
+When the interview ends, a Celery worker scores the transcript if `CELERY_BROKER_URL` is set. Without a broker, or if the worker does not answer in 90 seconds, the API scores it in a background thread:
 - **Technical Depth (0-100):** Understanding of internals, edge cases, and architectural trade-offs.
 - **Problem Solving (0-100):** Systematic debugging methodology and reasoning clarity.
 - **System Architecture (0-100):** Scalability considerations, caching strategies, and data consistency models.
@@ -122,7 +122,7 @@ Upon interview completion, transcript evaluation is processed asynchronously to 
   1. **External Monitor (UptimeRobot):** Configured continuous HTTP polling every 300 seconds (5 minutes), securely beneath the 15-minute threshold. The monitor was upgraded to query `/api/health` via `GET` and `HEAD` methods, ensuring Render's inactivity timer resets continuously 24/7.
   2. **FastAPI Lifespan Self-Ping:** An internal asynchronous daemon (`background_self_ping`) runs within the application lifecycle, pinging the public deployment URL every 7 minutes.
   3. **Silent Frontend Pre-Warm:** On homepage mount, the React client fires an unbuffered background fetch to `/api/ping`. By the time the user configures the interview parameters, the backend container, DB connection pool, and model routes are hot in memory.
-  - **Result:** P99 ping latency dropped to 87ms, eliminating cold starts entirely across 24/7 continuous operation within the monthly 750-hour allowance.
+  - **Result:** the container stays warm while the monitor runs. Response times have not been benchmarked yet.
 
 ### Challenge 2: Concurrency Race Conditions During Voice Barge-In
 - **Problem:** If a candidate spoke or typed an answer while the AI was actively streaming speech chunks, the server would spawn a second evaluation task while the first was still publishing audio. This led to interleaved speech audio, duplicate database entries, and desynchronized LangGraph state.
@@ -205,7 +205,7 @@ GROQ_MODEL=qwen/qwen3.8-27b
 
 # Fallback LLM Configuration
 GOOGLE_API_KEY=your_google_gemini_api_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.8-flash
 
 # Database Configuration (Leave blank for automatic zero-config SQLite fallback)
 POSTGRES_URL=

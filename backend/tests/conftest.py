@@ -1,4 +1,3 @@
-import os
 import pytest
 import asyncio
 from app.models.models import Base
