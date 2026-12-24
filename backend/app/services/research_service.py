@@ -12,6 +12,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, StateGraph
 
 from app.models import state
+from app.services.llm_text import content_to_text
 
 load_dotenv()
 
@@ -110,11 +111,15 @@ Be direct, highly technical, and realistic. No fluff or generic intro."""
             llm = ChatGroq(
                 model=FAST_MODEL,
                 temperature=0.2,
-                max_tokens=800,
-                api_key=groq_api_key
+                max_tokens=1500,
+                timeout=5.0,
+                max_retries=0,
+                api_key=groq_api_key,
+                # The model thinks before it answers, and that counts against max_tokens.
+                **({"reasoning_effort": "low"} if "gpt-oss" in FAST_MODEL else {}),
             )
             response = await llm.ainvoke([HumanMessage(content=prompt)])
-            return {"domain_context": response.content}
+            return {"domain_context": content_to_text(response.content)}
         except Exception as e:
             print(f"[Research] Groq generation notice: {e}. Trying secondary LLM...")
 
@@ -128,7 +133,7 @@ Be direct, highly technical, and realistic. No fluff or generic intro."""
                 api_key=google_api_key
             )
             response = await llm.ainvoke([HumanMessage(content=prompt)])
-            return {"domain_context": response.content}
+            return {"domain_context": content_to_text(response.content)}
         except Exception as e:
             print(f"[Research] Secondary Gemini notice: {e}.")
 
