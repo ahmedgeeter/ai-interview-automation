@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import logging
 import uuid
 import time
 import re
@@ -24,6 +25,8 @@ load_dotenv()
 
 import importlib
 
+logger = logging.getLogger(__name__)
+
 # Observability (Langfuse) initialization if configured
 langfuse_handler = None
 _langfuse_secret = os.getenv("LANGFUSE_SECRET_KEY", "")
@@ -32,9 +35,9 @@ if _langfuse_secret and not _langfuse_secret.startswith("sk-lf-..."):
         _lf_cb = importlib.import_module("langfuse.callback")
         CallbackHandler = getattr(_lf_cb, "CallbackHandler")
         langfuse_handler = CallbackHandler()
-        print("[Observability] Langfuse Tracing active.")
+        logger.info("Langfuse tracing active")
     except Exception as _lf_err:
-        print(f"[Observability] Langfuse disabled: {_lf_err}")
+        logger.warning("Langfuse disabled: %s", _lf_err)
 
 USE_GROQ_PRIMARY = os.getenv("USE_GROQ_PRIMARY", "true").lower() in ("true", "1", "yes")
 
@@ -287,7 +290,7 @@ async def interviewer_node(state: InterviewState):
             completion_tokens = token_usage.get("completion_tokens", 0)
             model_tag = f"{PRIMARY_MODEL_NAME} (primary)"
         except Exception as e1:
-            print(f"[LLM Tier 1 Notice] Primary {PRIMARY_MODEL_NAME} failed ({e1}). Switching to Tier 2 ({FALLBACK_MODEL_NAME})...")
+            logger.warning("Interviewer tier 1 (%s) failed: %s. Trying %s", PRIMARY_MODEL_NAME, e1, FALLBACK_MODEL_NAME)
             # Tier 2: smaller Groq model
             try:
                 start_time = time.time()
@@ -297,7 +300,7 @@ async def interviewer_node(state: InterviewState):
                 latency_ms = int((time.time() - start_time) * 1000)
                 model_tag = f"{FALLBACK_MODEL_NAME} (fallback)"
             except Exception as e2:
-                print(f"[LLM Tier 2 Notice] Fallback {FALLBACK_MODEL_NAME} failed ({e2}). Switching to Tier 3 ({TERTIARY_MODEL_NAME})...")
+                logger.warning("Interviewer tier 2 (%s) failed: %s. Trying %s", FALLBACK_MODEL_NAME, e2, TERTIARY_MODEL_NAME)
                 # Tier 3: Gemini
                 try:
                     start_time = time.time()
@@ -307,7 +310,7 @@ async def interviewer_node(state: InterviewState):
                     latency_ms = int((time.time() - start_time) * 1000)
                     model_tag = f"{TERTIARY_MODEL_NAME} (tertiary)"
                 except Exception as e3:
-                    print(f"[LLM Tier 3 Notice] Gemini failed ({e3}). Engaging Autonomous Scenario Engine...")
+                    logger.warning("Interviewer tier 3 (%s) failed: %s. Using scenario engine", TERTIARY_MODEL_NAME, e3)
                     # Tier 4: fixed questions, so the interview can go on without a model
                     latency_ms = 40
                     response = generate_autonomous_scenario(job_title, question_count, language, domain_context)
@@ -320,8 +323,8 @@ async def interviewer_node(state: InterviewState):
             "total_tokens": prompt_tokens + completion_tokens,
             "model_name": model_tag
         }
-    except Exception as general_err:
-        print(f"[Interviewer Node Error] Unexpected error: {general_err}")
+    except Exception:
+        logger.exception("Unexpected interviewer node error")
         response = generate_autonomous_scenario(job_title, question_count, language, domain_context)
         telemetry = {
             "latency_ms": 25,
@@ -372,7 +375,7 @@ async def guardrail_node(state: InterviewState):
         r"jailbreak"
     ]
     if any(re.search(pat, last_content, re.IGNORECASE) for pat in injection_patterns):
-        print(f"[Guardrail Alert] Prompt injection pattern detected: '{last_content[:50]}'")
+        logger.warning("Prompt injection pattern detected in candidate message")
         return {
             "cheat_signals": state.get("cheat_signals", 0) + 1,
             "latest_cheat_detected": True
@@ -468,11 +471,11 @@ Transcript:
             response_obj = await eval_structured.ainvoke([HumanMessage(content=full_prompt)])
             payload = ScorecardPayload.model_validate(response_obj).model_dump()
         except Exception as p_err:
-            print(f"[Evaluator Tier 1 Structured Error]: {p_err}. Trying standard prompt...")
+            logger.warning("Evaluator tier 1 structured output failed: %s. Trying standard prompt", p_err)
             resp = await primary_evaluator_llm.ainvoke([HumanMessage(content=full_prompt)])
             payload = parse_scorecard(resp.content)
     except Exception as e1:
-        print(f"[Evaluator Tier 1 Failed]: {e1}. Switching to Tier 2...")
+        logger.warning("Evaluator tier 1 failed: %s. Trying tier 2", e1)
 
     # Tier 2: smaller Groq model
     if not payload:
@@ -480,7 +483,7 @@ Transcript:
             fallback_res = await fallback_evaluator_llm.ainvoke([HumanMessage(content=full_prompt)])
             payload = parse_scorecard(fallback_res.content)
         except Exception as e2:
-            print(f"[Evaluator Tier 2 Failed]: {e2}. Switching to Tier 3...")
+            logger.warning("Evaluator tier 2 failed: %s. Trying tier 3", e2)
 
     # Tier 3: Gemini
     if not payload:
@@ -488,7 +491,7 @@ Transcript:
             gemini_res = await gemini_evaluator_llm.ainvoke([HumanMessage(content=full_prompt)])
             payload = parse_scorecard(gemini_res.content)
         except Exception as e3:
-            print(f"[Evaluator Tier 3 Failed]: {e3}. No scorecard for this session.")
+            logger.warning("Evaluator tier 3 failed: %s. No scorecard for this session", e3)
 
     return {
         "evaluation_payload": payload
