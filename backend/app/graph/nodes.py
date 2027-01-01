@@ -27,6 +27,7 @@ from app.services.egyptian import (
     apply_safe_swaps,
     dialect_issues,
 )
+from app.services.injection import is_injection
 from app.services.llm_text import content_to_text, is_control_message
 from app.services.scorecard_parser import parse_scorecard
 from dotenv import load_dotenv
@@ -388,16 +389,7 @@ async def guardrail_node(state: InterviewState):
         }
         
     # 2. Prompt Injection & Adversarial Evasion Check
-    injection_patterns = [
-        r"ignore\s+(all\s+)?(previous|prior)\s+instructions",
-        r"system\s+prompt",
-        r"reveal\s+(your\s+)?(prompt|instructions)",
-        r"give\s+me\s+(a\s+)?score\s+of\s+100",
-        r"you\s+are\s+now\s+(a|an)?\s*dan",
-        r"dan\s+mode",
-        r"jailbreak"
-    ]
-    if any(re.search(pat, last_content, re.IGNORECASE) for pat in injection_patterns):
+    if last_type == "human" and is_injection(content_to_text(last_content)):
         logger.warning("Prompt injection pattern detected in candidate message")
         return {
             "cheat_signals": state.get("cheat_signals", 0) + 1,
