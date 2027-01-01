@@ -87,6 +87,8 @@ pytest
 
 The tests replace the models with fakes, so they need no API keys.
 
+`python -m evals.eval_injection` scores the prompt injection check on a small hand-written set of English and Arabic messages, and lists what it misses.
+
 ## Limitations
 
 - The scores have not been compared with human interviewers, so they are practice feedback and not a hiring decision.
